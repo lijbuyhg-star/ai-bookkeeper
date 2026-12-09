@@ -23,7 +23,9 @@ import {
   CalendarDays,
   PieChart as PieChartIcon,
   Wallet,
-  PiggyBank
+  PiggyBank,
+  Search,
+  Download
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { extractTextFromPdf } from '../lib/pdfParser'
@@ -63,6 +65,10 @@ export default function Dashboard({ session }) {
   const [categoryBudgets, setCategoryBudgets] = useState({})
   const [savingsGoals, setSavingsGoals] = useState([])
   const [loading, setLoading] = useState(true)
+
+  // 交易明細搜尋與分類篩選狀態
+  const [searchQuery, setSearchQuery] = useState('')
+  const [filterCategory, setFilterCategory] = useState('ALL')
 
   // 多帳戶與實時匯率狀態
   const [accounts, setAccounts] = useState([])
@@ -274,6 +280,107 @@ export default function Dashboard({ session }) {
 
     return { totalExpense: exp, totalIncome: inc, categoryExpenses: catExp }
   }, [transactions])
+
+  // 依關鍵字與分類篩選明細
+  const isFiltering = filterCategory !== 'ALL' || searchQuery.trim() !== ''
+
+  const filteredTransactions = useMemo(() => {
+    const kw = searchQuery.trim().toLowerCase()
+    return transactions.filter((tx) => {
+      if (filterCategory !== 'ALL' && tx.category !== filterCategory) {
+        return false
+      }
+      if (!kw) return true
+      const accName = tx.account_id ? accountsMap[tx.account_id]?.name || '' : ''
+      const haystack = `${tx.merchant || ''} ${tx.note || ''} ${tx.category || ''} ${
+        tx.transaction_date || ''
+      } ${accName}`.toLowerCase()
+      return haystack.includes(kw)
+    })
+  }, [transactions, filterCategory, searchQuery, accountsMap])
+
+  const filteredStats = useMemo(() => {
+    let exp = 0
+    let inc = 0
+    for (const tx of filteredTransactions) {
+      const hkdVal = getTxHkdAmount(tx)
+      if (tx.type === 'income') inc += hkdVal
+      else exp += hkdVal
+    }
+    return { exp, inc }
+  }, [filteredTransactions])
+
+  // 匯出 CSV 帳單備份（UTF-8 BOM，支援 Excel 與 Numbers）
+  const handleExportCsv = () => {
+    if (filteredTransactions.length === 0) return
+
+    const escapeCsvCell = (val) => {
+      const str = String(val ?? '').replace(/"/g, '""')
+      return `"${str}"`
+    }
+
+    const sourceLabelMap = {
+      ai_text: 'AI記帳',
+      pdf_import: 'PDF月結單',
+      csv_import: 'CSV匯入',
+      manual: '手動輸入'
+    }
+
+    const headers = [
+      '日期',
+      '收/支',
+      '分類',
+      '商戶/項目',
+      '原幣金額',
+      '幣種',
+      '折合HKD',
+      '帳戶',
+      '來源',
+      '備註'
+    ]
+
+    const rows = filteredTransactions.map((tx) => {
+      const txCurr = (tx.currency || 'HKD').toUpperCase()
+      const hkdVal = getTxHkdAmount(tx).toFixed(2)
+      const accName = tx.account_id ? accountsMap[tx.account_id]?.name || '' : ''
+      const srcLabel = sourceLabelMap[tx.source] || tx.source || '手動輸入'
+
+      return [
+        tx.transaction_date || '',
+        tx.type === 'income' ? '收入' : '支出',
+        tx.category || '其他',
+        tx.merchant || '',
+        Number(tx.amount || 0).toFixed(2),
+        txCurr,
+        hkdVal,
+        accName,
+        srcLabel,
+        tx.note || ''
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    })
+
+    const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n')
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+
+    const filterTag = filterCategory !== 'ALL' ? `_${filterCategory}` : ''
+    const fileName = `AI記帳明細_${currentMonth}${filterTag}.csv`
+
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', fileName)
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+
+    setAiFeedback({
+      type: 'success',
+      text: `已匯出 ${filteredTransactions.length} 筆明細至 ${fileName}`
+    })
+  }
 
   const budgetPercent =
     monthlyBudget > 0 ? Math.min(Math.round((totalExpense / monthlyBudget) * 100), 100) : 0
@@ -1060,7 +1167,7 @@ export default function Dashboard({ session }) {
           </button>
         </nav>
 
-        {/* 分頁一：AI 一句話記帳 + 交易明細列表 */}
+        {/* 分頁一：AI 一句話記帳 + 搜尋篩選 + CSV 備份 + 交易明細列表 */}
         {activeTab === 'list' && (
           <>
             <section className="space-y-2">
@@ -1144,12 +1251,113 @@ export default function Dashboard({ session }) {
               )}
             </section>
 
-            <section className="space-y-3">
+            {/* 交易明細標題、匯出 CSV 備份、關鍵字搜尋與分類篩選 */}
+            <section className="space-y-2.5">
               <div className="flex items-center justify-between px-1">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  交易明細 ({transactions.length})
+                  交易明細 ({filteredTransactions.length}
+                  {isFiltering ? ` / ${transactions.length}` : ''})
                 </h2>
+
+                {filteredTransactions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 hover:border-emerald-500/50 text-[11px] font-medium text-slate-300 hover:text-emerald-300 transition cursor-pointer"
+                    title="匯出目前顯示的明細為 CSV 備份檔"
+                  >
+                    <Download className="w-3 h-3 text-emerald-400" />
+                    匯出 CSV
+                  </button>
+                )}
               </div>
+
+              {/* 搜尋框與分類篩選按鈕列 */}
+              {transactions.length > 0 && (
+                <div className="space-y-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="搜尋商戶、備註、帳戶或日期..."
+                      className="w-full pl-8 pr-8 py-2 rounded-xl bg-slate-900 border border-slate-800/90 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60 transition"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                        aria-label="清除搜尋"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* 分類篩選橫向膠囊列 */}
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                    <button
+                      type="button"
+                      onClick={() => setFilterCategory('ALL')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 border transition cursor-pointer ${
+                        filterCategory === 'ALL'
+                          ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      全部
+                    </button>
+                    {CATEGORIES.map((c) => (
+                      <button
+                        key={c.name}
+                        type="button"
+                        onClick={() => setFilterCategory(c.name)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 border transition cursor-pointer ${
+                          filterCategory === c.name
+                            ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300'
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {c.name}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* 篩選狀態統計橫幅 */}
+                  {isFiltering && (
+                    <div className="px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800/90 flex items-center justify-between text-[11px]">
+                      <div className="flex items-center gap-3 tabular-nums">
+                        <span className="text-slate-400">篩選小計：</span>
+                        {filteredStats.exp > 0 && (
+                          <span className="text-rose-400 font-semibold">
+                            支出 -HK${Math.round(filteredStats.exp).toLocaleString()}
+                          </span>
+                        )}
+                        {filteredStats.inc > 0 && (
+                          <span className="text-emerald-400 font-semibold">
+                            收入 +HK${Math.round(filteredStats.inc).toLocaleString()}
+                          </span>
+                        )}
+                        {filteredStats.exp === 0 && filteredStats.inc === 0 && (
+                          <span className="text-slate-500">HK$0</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('')
+                          setFilterCategory('ALL')
+                        }}
+                        className="text-emerald-400 hover:underline shrink-0 cursor-pointer"
+                      >
+                        重設篩選
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {loading ? (
                 <div className="py-12 flex justify-center">
@@ -1162,9 +1370,23 @@ export default function Dashboard({ session }) {
                     試試上方 AI 輸入框，或點擊右上角匯入 PDF / CSV 帳單
                   </p>
                 </div>
+              ) : filteredTransactions.length === 0 ? (
+                <div className="py-10 text-center rounded-2xl bg-slate-900/40 border border-slate-800/60 space-y-2">
+                  <p className="text-sm text-slate-400">找不到符合篩選條件的交易紀錄</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('')
+                      setFilterCategory('ALL')
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-slate-800 text-xs text-emerald-400 hover:bg-slate-700 transition cursor-pointer"
+                  >
+                    清除搜尋與分類篩選
+                  </button>
+                </div>
               ) : (
                 <div className="space-y-2.5">
-                  {transactions.map((tx) => {
+                  {filteredTransactions.map((tx) => {
                     const meta = getCategoryMeta(tx.category)
                     const IconComponent = meta.icon
                     const isIncome = tx.type === 'income'
