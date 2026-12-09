@@ -1,36 +1,36 @@
 // 檔案路徑：ai-bookkeeper/src/components/CalendarView.jsx
 import { useState, useMemo, useEffect } from 'react'
 import { getCategoryMeta, getTodayLocal } from '../constants/categories'
+import { getTxHkdAmount, formatMoney } from '../lib/currency'
 
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六']
 
-export default function CalendarView({ currentMonth, transactions }) {
+export default function CalendarView({ currentMonth, transactions, accountsMap = {} }) {
   const todayStr = getTodayLocal()
   const [selectedDate, setSelectedDate] = useState(() =>
     todayStr.startsWith(currentMonth) ? todayStr : `${currentMonth}-01`
   )
 
-  // 切換月份時自動將選取日期重設到該月今天或 1 號
   useEffect(() => {
     setSelectedDate(todayStr.startsWith(currentMonth) ? todayStr : `${currentMonth}-01`)
   }, [currentMonth, todayStr])
 
-  // 彙整每日收入與支出總額
+  // 彙整每日收入與支出總額（統一折合 HKD 計算）
   const dailyTotals = useMemo(() => {
     const map = {}
     for (const tx of transactions) {
       const d = tx.transaction_date
       if (!map[d]) map[d] = { expense: 0, income: 0 }
+      const hkdVal = getTxHkdAmount(tx)
       if (tx.type === 'income') {
-        map[d].income += Number(tx.amount)
+        map[d].income += hkdVal
       } else {
-        map[d].expense += Number(tx.amount)
+        map[d].expense += hkdVal
       }
     }
     return map
   }, [transactions])
 
-  // 計算當月日曆格子陣列
   const calendarDays = useMemo(() => {
     const [year, month] = currentMonth.split('-').map(Number)
     const firstWeekday = new Date(year, month - 1, 1).getDay()
@@ -51,7 +51,6 @@ export default function CalendarView({ currentMonth, transactions }) {
     return cells
   }, [currentMonth, dailyTotals])
 
-  // 篩選出目前點擊日期的交易明細
   const selectedTransactions = useMemo(
     () => transactions.filter((tx) => tx.transaction_date === selectedDate),
     [transactions, selectedDate]
@@ -61,9 +60,7 @@ export default function CalendarView({ currentMonth, transactions }) {
 
   return (
     <div className="space-y-4">
-      {/* 月曆主體卡片 */}
       <div className="p-4 rounded-3xl bg-slate-900 border border-slate-800/80 space-y-3">
-        {/* 星期表頭 */}
         <div className="grid grid-cols-7 text-center">
           {WEEKDAYS.map((w, idx) => (
             <span
@@ -77,7 +74,6 @@ export default function CalendarView({ currentMonth, transactions }) {
           ))}
         </div>
 
-        {/* 日期格子 */}
         <div className="grid grid-cols-7 gap-1">
           {calendarDays.map((cell, idx) => {
             if (!cell) {
@@ -131,7 +127,6 @@ export default function CalendarView({ currentMonth, transactions }) {
         </div>
       </div>
 
-      {/* 點選日期的當日收支明細 */}
       <div className="space-y-2.5">
         <div className="flex items-center justify-between px-1">
           <h3 className="text-xs font-semibold text-slate-300 tabular-nums">
@@ -140,11 +135,14 @@ export default function CalendarView({ currentMonth, transactions }) {
           <div className="flex items-center gap-3 text-xs tabular-nums">
             {selectedDayStats.income > 0 && (
               <span className="text-emerald-400">
-                收入 +${selectedDayStats.income.toLocaleString()}
+                收入 +${Math.round(selectedDayStats.income).toLocaleString()}
               </span>
             )}
             <span className="text-slate-400">
-              支出 <strong className="text-white">${selectedDayStats.expense.toLocaleString()}</strong>
+              支出{' '}
+              <strong className="text-white">
+                ${Math.round(selectedDayStats.expense).toLocaleString()}
+              </strong>
             </span>
           </div>
         </div>
@@ -159,6 +157,9 @@ export default function CalendarView({ currentMonth, transactions }) {
               const meta = getCategoryMeta(tx.category)
               const IconComponent = meta.icon
               const isIncome = tx.type === 'income'
+              const txCurr = tx.currency || 'HKD'
+              const hkdVal = getTxHkdAmount(tx)
+              const accName = tx.account_id ? accountsMap[tx.account_id]?.name : null
 
               return (
                 <div
@@ -173,16 +174,32 @@ export default function CalendarView({ currentMonth, transactions }) {
                     </div>
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-white truncate">{tx.merchant}</p>
-                      <p className="text-[11px] text-slate-400">{tx.category}</p>
+                      <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                        <span>{tx.category}</span>
+                        {accName && (
+                          <>
+                            <span>·</span>
+                            <span className="text-sky-400 truncate max-w-[90px]">{accName}</span>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </div>
-                  <span
-                    className={`text-sm font-semibold tabular-nums shrink-0 ${
-                      isIncome ? 'text-emerald-400' : 'text-white'
-                    }`}
-                  >
-                    {isIncome ? '+' : '-'}${Number(tx.amount).toLocaleString()}
-                  </span>
+                  <div className="text-right shrink-0">
+                    <span
+                      className={`text-sm font-semibold tabular-nums block ${
+                        isIncome ? 'text-emerald-400' : 'text-white'
+                      }`}
+                    >
+                      {isIncome ? '+' : '-'}
+                      {formatMoney(tx.amount, txCurr)}
+                    </span>
+                    {txCurr !== 'HKD' && (
+                      <span className="text-[10px] text-slate-400 tabular-nums">
+                        ≈ {formatMoney(hkdVal, 'HKD')}
+                      </span>
+                    )}
+                  </div>
                 </div>
               )
             })}

@@ -1,5 +1,5 @@
 // 檔案路徑：ai-bookkeeper/src/pages/Dashboard.jsx
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import {
   LogOut,
   Plus,
@@ -20,12 +20,22 @@ import {
   Square,
   List,
   CalendarDays,
-  PieChart as PieChartIcon
+  PieChart as PieChartIcon,
+  Wallet
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { extractTextFromPdf } from '../lib/pdfParser'
 import CalendarView from '../components/CalendarView'
 import AnalyticsView from '../components/AnalyticsView'
+import AccountsModal from '../components/AccountsModal'
+import {
+  SUPPORTED_CURRENCIES,
+  fetchLiveRates,
+  getRateToHkd,
+  convertCurrency,
+  getTxHkdAmount,
+  formatMoney
+} from '../lib/currency'
 import {
   CATEGORIES,
   getCategoryMeta,
@@ -34,15 +44,23 @@ import {
 } from '../constants/categories'
 
 export default function Dashboard({ session }) {
-  // 當前檢視的月份 (YYYY-MM) 與分頁模式 ('list' | 'calendar' | 'charts')
   const [currentMonth, setCurrentMonth] = useState(getCurrentMonthLocal())
   const [activeTab, setActiveTab] = useState('list')
   const [transactions, setTransactions] = useState([])
   const [monthlyBudget, setMonthlyBudget] = useState(0)
   const [loading, setLoading] = useState(true)
 
-  // AI 一句話記帳狀態
+  // 多帳戶與實時匯率狀態
+  const [accounts, setAccounts] = useState([])
+  const [allTxForBalances, setAllTxForBalances] = useState([])
+  const [rates, setRates] = useState({})
+  const [ratesUpdatedAt, setRatesUpdatedAt] = useState(null)
+  const [refreshingRates, setRefreshingRates] = useState(false)
+  const [showAccountsModal, setShowAccountsModal] = useState(false)
+
+  // AI 一句話記帳狀態（支援指定預設帳戶）
   const [aiInput, setAiInput] = useState('')
+  const [aiAccountId, setAiAccountId] = useState('')
   const [aiParsing, setAiParsing] = useState(false)
   const [aiFeedback, setAiFeedback] = useState(null)
 
@@ -54,6 +72,7 @@ export default function Dashboard({ session }) {
 
   // PDF 月結單解析與預覽匯入狀態
   const [showPdfModal, setShowPdfModal] = useState(false)
+  const [pdfAccountId, setPdfAccountId] = useState('')
   const [pdfFile, setPdfFile] = useState(null)
   const [pdfPassword, setPdfPassword] = useState('')
   const [pdfNeedsPassword, setPdfNeedsPassword] = useState(false)
@@ -63,16 +82,50 @@ export default function Dashboard({ session }) {
   const [pdfImporting, setPdfImporting] = useState(false)
   const fileInputRef = useRef(null)
 
-  // 手動新增記帳表單欄位
+  // 手動新增記帳表單欄位（支援多幣種與選擇帳戶）
   const [txType, setTxType] = useState('expense')
   const [merchant, setMerchant] = useState('')
   const [amount, setAmount] = useState('')
+  const [txCurrency, setTxCurrency] = useState('HKD')
+  const [txAccountId, setTxAccountId] = useState('')
   const [category, setCategory] = useState('餐飲')
   const [txDate, setTxDate] = useState(getTodayLocal())
   const [note, setNote] = useState('')
 
   // 預算設定欄位
   const [budgetInput, setBudgetInput] = useState('')
+
+  // 初始化載入實時匯率
+  const loadRates = useCallback(async (force = false) => {
+    if (force) setRefreshingRates(true)
+    const res = await fetchLiveRates(force)
+    setRates(res.rates)
+    setRatesUpdatedAt(res.updatedAt)
+    if (force) setRefreshingRates(false)
+  }, [])
+
+  useEffect(() => {
+    loadRates(false)
+  }, [loadRates])
+
+  // 載入所有帳戶及累計交易（確保跨月份帳戶餘額永遠精準）
+  const fetchAccountsAndBalances = useCallback(async () => {
+    const [accRes, allTxRes] = await Promise.all([
+      supabase.from('accounts').select('*').order('created_at', { ascending: true }),
+      supabase.from('transactions').select('account_id, amount, type, currency, exchange_rate')
+    ])
+
+    if (!accRes.error && accRes.data) {
+      setAccounts(accRes.data)
+    }
+    if (!allTxRes.error && allTxRes.data) {
+      setAllTxForBalances(allTxRes.data)
+    }
+  }, [])
+
+  useEffect(() => {
+    fetchAccountsAndBalances()
+  }, [fetchAccountsAndBalances])
 
   // 載入指定月份的交易紀錄與預算設定
   const fetchMonthData = useCallback(async () => {
@@ -116,7 +169,45 @@ export default function Dashboard({ session }) {
     fetchMonthData()
   }, [fetchMonthData])
 
-  // 切換上一個月 / 下一個月
+  // 建立帳戶 ID 對照表與即時結餘計算（支援跨幣種扣款自動換算）
+  const accountsMap = useMemo(() => {
+    const map = {}
+    for (const acc of accounts) {
+      map[acc.id] = acc
+    }
+    return map
+  }, [accounts])
+
+  const accountBalances = useMemo(() => {
+    const balances = {}
+    for (const acc of accounts) {
+      balances[acc.id] = Number(acc.initial_balance || 0)
+    }
+
+    for (const tx of allTxForBalances) {
+      if (!tx.account_id || !accountsMap[tx.account_id]) continue
+      const acc = accountsMap[tx.account_id]
+      const txCurr = (tx.currency || 'HKD').toUpperCase()
+      const accCurr = (acc.currency || 'HKD').toUpperCase()
+
+      let deltaInAccCurrency = 0
+      if (txCurr === accCurr) {
+        deltaInAccCurrency = Number(tx.amount) || 0
+      } else {
+        const hkdVal = getTxHkdAmount(tx)
+        deltaInAccCurrency = convertCurrency(hkdVal, 'HKD', accCurr, rates)
+      }
+
+      if (tx.type === 'income') {
+        balances[acc.id] += deltaInAccCurrency
+      } else {
+        balances[acc.id] -= deltaInAccCurrency
+      }
+    }
+
+    return balances
+  }, [accounts, accountsMap, allTxForBalances, rates])
+
   const shiftMonth = (offset) => {
     const [year, month] = currentMonth.split('-').map(Number)
     const target = new Date(year, month - 1 + offset, 1)
@@ -125,20 +216,28 @@ export default function Dashboard({ session }) {
     setConfirmDeleteId(null)
   }
 
-  // 計算本月總支出與總收入
+  // 計算本月總支出與總收入（統一折合 HKD）
   const totalExpense = transactions
     .filter((t) => t.type === 'expense')
-    .reduce((sum, t) => sum + Number(t.amount), 0)
+    .reduce((sum, t) => sum + getTxHkdAmount(t), 0)
 
   const totalIncome = transactions
     .filter((t) => t.type === 'income')
-    .reduce((sum, t) => sum + Number(t.amount), 0)
+    .reduce((sum, t) => sum + getTxHkdAmount(t), 0)
 
   const budgetPercent =
     monthlyBudget > 0 ? Math.min(Math.round((totalExpense / monthlyBudget) * 100), 100) : 0
   const isOverBudget = monthlyBudget > 0 && totalExpense > monthlyBudget
 
-  // AI 自然語言一句話記帳處理
+  // 選擇手動記帳帳戶時，自動同步該帳戶預設幣種
+  const handleSelectManualAccount = (accId) => {
+    setTxAccountId(accId)
+    if (accId && accountsMap[accId]) {
+      setTxCurrency(accountsMap[accId].currency || 'HKD')
+    }
+  }
+
+  // AI 自然語言一句話記帳處理（支援自動辨識外幣與指定帳戶）
   const handleAiQuickAdd = async (e) => {
     e.preventDefault()
     if (!aiInput.trim() || aiParsing) return
@@ -146,11 +245,15 @@ export default function Dashboard({ session }) {
     setAiParsing(true)
     setAiFeedback(null)
 
+    const selectedAcc = aiAccountId ? accountsMap[aiAccountId] : null
+    const defaultCurr = selectedAcc ? selectedAcc.currency : 'HKD'
+
     try {
       const { data, error } = await supabase.functions.invoke('ai-parse-transaction', {
         body: {
           text: aiInput.trim(),
-          today: getTodayLocal()
+          today: getTodayLocal(),
+          defaultCurrency: defaultCurr
         }
       })
 
@@ -181,15 +284,22 @@ export default function Dashboard({ session }) {
         return
       }
 
-      const rowsToInsert = parsedItems.map((item) => ({
-        transaction_date: item.transaction_date || getTodayLocal(),
-        merchant: String(item.merchant || '未命名項目').trim(),
-        amount: Math.abs(Number(item.amount) || 0),
-        type: item.type === 'income' ? 'income' : 'expense',
-        category: item.type === 'income' ? '收入' : item.category || '其他',
-        note: item.note ? String(item.note).trim() : null,
-        source: 'ai_text'
-      }))
+      const rowsToInsert = parsedItems.map((item) => {
+        const curr = (item.currency || defaultCurr || 'HKD').toUpperCase()
+        const rateToHkd = getRateToHkd(curr, rates)
+        return {
+          transaction_date: item.transaction_date || getTodayLocal(),
+          merchant: String(item.merchant || '未命名項目').trim(),
+          amount: Math.abs(Number(item.amount) || 0),
+          currency: curr,
+          exchange_rate: rateToHkd,
+          account_id: aiAccountId || null,
+          type: item.type === 'income' ? 'income' : 'expense',
+          category: item.type === 'income' ? '收入' : item.category || '其他',
+          note: item.note ? String(item.note).trim() : null,
+          source: 'ai_text'
+        }
+      })
 
       const { error: insertError } = await supabase.from('transactions').insert(rowsToInsert)
       if (insertError) {
@@ -197,7 +307,13 @@ export default function Dashboard({ session }) {
       }
 
       const summaryText = rowsToInsert
-        .map((r) => `${r.merchant} (${r.category}) ${r.type === 'income' ? '+' : '-'}$${r.amount}`)
+        .map(
+          (r) =>
+            `${r.merchant} (${r.category}) ${r.type === 'income' ? '+' : '-'}${formatMoney(
+              r.amount,
+              r.currency
+            )}`
+        )
         .join('、')
 
       setAiFeedback({
@@ -206,6 +322,7 @@ export default function Dashboard({ session }) {
       })
       setAiInput('')
 
+      fetchAccountsAndBalances()
       const firstMonth = rowsToInsert[0].transaction_date.slice(0, 7)
       if (firstMonth && firstMonth !== currentMonth) {
         setCurrentMonth(firstMonth)
@@ -233,7 +350,6 @@ export default function Dashboard({ session }) {
     setShowPdfModal(true)
   }
 
-  // 處理 PDF 讀取與 AI 批次解析
   const processPdfStatement = async (fileToProcess, passwordInput = '') => {
     if (!fileToProcess) return
     setPdfError('')
@@ -360,10 +476,17 @@ export default function Dashboard({ session }) {
     setPdfImporting(true)
     setPdfError('')
 
+    const targetAcc = pdfAccountId ? accountsMap[pdfAccountId] : null
+    const importCurr = targetAcc ? targetAcc.currency : 'HKD'
+    const rateToHkd = getRateToHkd(importCurr, rates)
+
     const rowsToInsert = selectedItems.map((item) => ({
       transaction_date: item.transaction_date,
       merchant: item.merchant,
       amount: item.amount,
+      currency: importCurr,
+      exchange_rate: rateToHkd,
+      account_id: pdfAccountId || null,
       type: item.type,
       category: item.type === 'income' ? '收入' : item.category,
       note: item.note || null,
@@ -384,6 +507,7 @@ export default function Dashboard({ session }) {
       text: `成功從月結單匯入 ${rowsToInsert.length} 筆交易紀錄！`
     })
 
+    fetchAccountsAndBalances()
     const targetMonth = rowsToInsert[0].transaction_date.slice(0, 7)
     if (targetMonth && targetMonth !== currentMonth) {
       setCurrentMonth(targetMonth)
@@ -392,16 +516,21 @@ export default function Dashboard({ session }) {
     }
   }
 
-  // 手動儲存新增的交易紀錄
+  // 手動儲存新增的交易紀錄（含帳戶與即時匯率）
   const handleAddTransaction = async (e) => {
     e.preventDefault()
     if (!merchant.trim() || !amount || Number(amount) <= 0) return
 
     setSubmitting(true)
+    const rateToHkd = getRateToHkd(txCurrency, rates)
+
     const { error } = await supabase.from('transactions').insert({
       transaction_date: txDate,
       merchant: merchant.trim(),
       amount: Number(amount),
+      currency: txCurrency,
+      exchange_rate: rateToHkd,
+      account_id: txAccountId || null,
       type: txType,
       category: txType === 'income' ? '收入' : category,
       note: note.trim() || null,
@@ -415,10 +544,10 @@ export default function Dashboard({ session }) {
       setNote('')
       setShowAddModal(false)
       fetchMonthData()
+      fetchAccountsAndBalances()
     }
   }
 
-  // 儲存每月預設總預算
   const handleSaveBudget = async (e) => {
     e.preventDefault()
     const numericBudget = Number(budgetInput)
@@ -442,12 +571,12 @@ export default function Dashboard({ session }) {
     }
   }
 
-  // 刪除交易紀錄
   const handleDeleteTransaction = async (id) => {
     const { error } = await supabase.from('transactions').delete().eq('id', id)
     if (!error) {
       setTransactions((prev) => prev.filter((item) => item.id !== id))
       setConfirmDeleteId(null)
+      fetchAccountsAndBalances()
     }
   }
 
@@ -456,6 +585,10 @@ export default function Dashboard({ session }) {
   }
 
   const selectedPdfCount = pdfPreviewList.filter((i) => i.checked).length
+  const manualHkdPreview =
+    txCurrency !== 'HKD' && Number(amount) > 0
+      ? Number(amount) * getRateToHkd(txCurrency, rates)
+      : null
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-28">
@@ -508,19 +641,83 @@ export default function Dashboard({ session }) {
           </div>
         </header>
 
-        {/* 本月收支與預算總覽卡片 */}
+        {/* 多帳戶資產橫向卡片列 */}
+        <section className="space-y-2">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[11px] font-semibold text-slate-400 flex items-center gap-1.5">
+              <Wallet className="w-3.5 h-3.5 text-emerald-400" />
+              我的帳戶資產
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowAccountsModal(true)}
+              className="text-[11px] font-medium text-emerald-400 hover:underline cursor-pointer"
+            >
+              管理帳戶 / 匯率 →
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2.5 overflow-x-auto pb-1 no-scrollbar">
+            {accounts.map((acc) => {
+              const bal = accountBalances[acc.id] ?? Number(acc.initial_balance || 0)
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  onClick={() => setShowAccountsModal(true)}
+                  className="px-3.5 py-2.5 rounded-2xl bg-slate-900 border border-slate-800/90 hover:border-slate-700 text-left shrink-0 min-w-[132px] transition cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-300 truncate max-w-[85px]">
+                      {acc.name}
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                      {acc.currency}
+                    </span>
+                  </div>
+                  <p
+                    className={`text-sm font-bold mt-1 tabular-nums ${
+                      bal < 0 ? 'text-rose-400' : 'text-white'
+                    }`}
+                  >
+                    {formatMoney(bal, acc.currency)}
+                  </p>
+                </button>
+              )
+            })}
+
+            <button
+              type="button"
+              onClick={() => setShowAccountsModal(true)}
+              className="px-3.5 py-2.5 rounded-2xl border border-dashed border-slate-700 hover:border-emerald-400/60 bg-slate-900/40 text-slate-400 hover:text-emerald-300 flex flex-col items-center justify-center shrink-0 min-w-[105px] h-[62px] transition cursor-pointer"
+            >
+              <Plus className="w-4 h-4 mb-0.5" />
+              <span className="text-[11px] font-medium">添加帳戶</span>
+            </button>
+          </div>
+        </section>
+
+        {/* 本月收支與預算總覽卡片（折合 HKD） */}
         <section className="p-5 rounded-3xl bg-gradient-to-br from-slate-900 to-slate-900/70 border border-slate-800/80 shadow-lg space-y-4">
           <div className="flex items-end justify-between">
             <div>
-              <p className="text-xs text-slate-400">本月總支出</p>
+              <p className="text-xs text-slate-400">本月總支出（折合 HKD）</p>
               <p className="text-3xl font-bold text-white tracking-tight mt-1 tabular-nums">
-                ${totalExpense.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                HK$
+                {totalExpense.toLocaleString('en-US', {
+                  minimumFractionDigits: 0,
+                  maximumFractionDigits: 2
+                })}
               </p>
             </div>
             <div className="text-right">
               <p className="text-xs text-slate-400">本月收入</p>
               <p className="text-sm font-semibold text-emerald-400 mt-0.5 tabular-nums">
-                +${totalIncome.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                +HK$
+                {totalIncome.toLocaleString('en-US', {
+                  minimumFractionDigits: 0,
+                  maximumFractionDigits: 2
+                })}
               </p>
             </div>
           </div>
@@ -530,8 +727,8 @@ export default function Dashboard({ session }) {
               <span className="text-slate-400">
                 {monthlyBudget > 0
                   ? isOverBudget
-                    ? `已超支 $${(totalExpense - monthlyBudget).toLocaleString()}`
-                    : `剩餘預算 $${(monthlyBudget - totalExpense).toLocaleString()}`
+                    ? `已超支 HK$${Math.round(totalExpense - monthlyBudget).toLocaleString()}`
+                    : `剩餘預算 HK$${Math.round(monthlyBudget - totalExpense).toLocaleString()}`
                   : '尚未設定每月預算上限'}
               </span>
               {monthlyBudget > 0 && (
@@ -602,36 +799,57 @@ export default function Dashboard({ session }) {
             <section className="space-y-2">
               <form
                 onSubmit={handleAiQuickAdd}
-                className="p-2 rounded-2xl bg-slate-900 border border-emerald-500/30 focus-within:border-emerald-400 transition flex items-center gap-2 shadow-sm"
+                className="p-2 rounded-2xl bg-slate-900 border border-emerald-500/30 focus-within:border-emerald-400 transition space-y-1.5 shadow-sm"
               >
-                <div className="pl-2 text-emerald-400 shrink-0">
-                  <Sparkles className="w-4 h-4" />
+                <div className="flex items-center gap-2">
+                  <div className="pl-2 text-emerald-400 shrink-0">
+                    <Sparkles className="w-4 h-4" />
+                  </div>
+                  <input
+                    type="text"
+                    value={aiInput}
+                    onChange={(e) => setAiInput(e.target.value)}
+                    disabled={aiParsing}
+                    placeholder="AI 記帳：如「午餐 58」或「拉麵 1200 日圓」"
+                    className="w-full bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none py-1"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!aiInput.trim() || aiParsing}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shrink-0 transition cursor-pointer"
+                  >
+                    {aiParsing ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        解析中
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-3.5 h-3.5" />
+                        記帳
+                      </>
+                    )}
+                  </button>
                 </div>
-                <input
-                  type="text"
-                  value={aiInput}
-                  onChange={(e) => setAiInput(e.target.value)}
-                  disabled={aiParsing}
-                  placeholder="AI 一句話記帳：例如「午餐譚仔 58，地鐵 12」"
-                  className="w-full bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none py-1.5"
-                />
-                <button
-                  type="submit"
-                  disabled={!aiInput.trim() || aiParsing}
-                  className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shrink-0 transition cursor-pointer"
-                >
-                  {aiParsing ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      解析中
-                    </>
-                  ) : (
-                    <>
-                      <Send className="w-3.5 h-3.5" />
-                      記帳
-                    </>
-                  )}
-                </button>
+
+                {/* 可選扣款/入帳帳戶列 */}
+                {accounts.length > 0 && (
+                  <div className="flex items-center gap-1.5 px-2 pt-1 border-t border-slate-800/80 text-[11px]">
+                    <span className="text-slate-500 shrink-0">記帳帳戶：</span>
+                    <select
+                      value={aiAccountId}
+                      onChange={(e) => setAiAccountId(e.target.value)}
+                      className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-slate-300 focus:outline-none focus:border-emerald-500"
+                    >
+                      <option value="">不指定帳戶</option>
+                      {accounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} ({acc.currency})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </form>
 
               {aiFeedback && (
@@ -682,6 +900,9 @@ export default function Dashboard({ session }) {
                     const meta = getCategoryMeta(tx.category)
                     const IconComponent = meta.icon
                     const isIncome = tx.type === 'income'
+                    const txCurr = tx.currency || 'HKD'
+                    const hkdVal = getTxHkdAmount(tx)
+                    const accName = tx.account_id ? accountsMap[tx.account_id]?.name : null
 
                     return (
                       <div
@@ -708,28 +929,42 @@ export default function Dashboard({ session }) {
                                 </span>
                               )}
                             </div>
-                            <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5">
+                            <div className="flex items-center flex-wrap gap-1.5 text-xs text-slate-400 mt-0.5">
                               <span>{tx.transaction_date}</span>
                               <span>·</span>
                               <span>{tx.category}</span>
+                              {accName && (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-sky-400">{accName}</span>
+                                </>
+                              )}
                               {tx.note && (
                                 <>
                                   <span>·</span>
-                                  <span className="truncate max-w-[110px]">{tx.note}</span>
+                                  <span className="truncate max-w-[95px]">{tx.note}</span>
                                 </>
                               )}
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2.5 shrink-0">
-                          <span
-                            className={`text-sm font-semibold tabular-nums ${
-                              isIncome ? 'text-emerald-400' : 'text-white'
-                            }`}
-                          >
-                            {isIncome ? '+' : '-'}${Number(tx.amount).toLocaleString()}
-                          </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="text-right">
+                            <span
+                              className={`text-sm font-semibold tabular-nums block ${
+                                isIncome ? 'text-emerald-400' : 'text-white'
+                              }`}
+                            >
+                              {isIncome ? '+' : '-'}
+                              {formatMoney(tx.amount, txCurr)}
+                            </span>
+                            {txCurr !== 'HKD' && (
+                              <span className="text-[10px] text-slate-400 tabular-nums">
+                                ≈ {formatMoney(hkdVal, 'HKD')}
+                              </span>
+                            )}
+                          </div>
 
                           {confirmDeleteId === tx.id ? (
                             <button
@@ -759,7 +994,11 @@ export default function Dashboard({ session }) {
 
         {/* 分頁二：日曆視圖 */}
         {activeTab === 'calendar' && (
-          <CalendarView currentMonth={currentMonth} transactions={transactions} />
+          <CalendarView
+            currentMonth={currentMonth}
+            transactions={transactions}
+            accountsMap={accountsMap}
+          />
         )}
 
         {/* 分頁三：圓形圖、棒形圖與 AI 分析 */}
@@ -783,6 +1022,20 @@ export default function Dashboard({ session }) {
         <Plus className="w-6 h-6 stroke-[2.5]" />
       </button>
 
+      {/* 多帳戶與實時匯率管理彈窗 */}
+      {showAccountsModal && (
+        <AccountsModal
+          onClose={() => setShowAccountsModal(false)}
+          accounts={accounts}
+          accountBalances={accountBalances}
+          rates={rates}
+          ratesUpdatedAt={ratesUpdatedAt}
+          onRefreshRates={() => loadRates(true)}
+          refreshingRates={refreshingRates}
+          onAccountsChanged={fetchAccountsAndBalances}
+        />
+      )}
+
       {/* PDF 月結單匯入與預覽彈窗 */}
       {showPdfModal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-4">
@@ -799,6 +1052,24 @@ export default function Dashboard({ session }) {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {accounts.length > 0 && (
+              <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs shrink-0">
+                <span className="text-slate-400">對應入帳/扣款帳戶：</span>
+                <select
+                  value={pdfAccountId}
+                  onChange={(e) => setPdfAccountId(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white focus:outline-none"
+                >
+                  <option value="">不指定帳戶 (HKD)</option>
+                  {accounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.name} ({acc.currency})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {pdfPreviewList.length === 0 && (
               <div className="space-y-4">
@@ -966,10 +1237,10 @@ export default function Dashboard({ session }) {
         </div>
       )}
 
-      {/* 手動新增記帳底部彈窗 */}
+      {/* 手動新增記帳底部彈窗（支援多幣種與選擇帳戶） */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-4">
-          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-white">手動新增記帳</h3>
               <button
@@ -1006,9 +1277,21 @@ export default function Dashboard({ session }) {
             </div>
 
             <form onSubmit={handleAddTransaction} className="space-y-3.5">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">金額</label>
+              {/* 幣種 + 金額輸入 */}
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">幣種與金額</label>
+                <div className="flex gap-2">
+                  <select
+                    value={txCurrency}
+                    onChange={(e) => setTxCurrency(e.target.value)}
+                    className="px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    {SUPPORTED_CURRENCIES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.code}
+                      </option>
+                    ))}
+                  </select>
                   <input
                     type="number"
                     step="0.01"
@@ -1017,8 +1300,32 @@ export default function Dashboard({ session }) {
                     value={amount}
                     onChange={(e) => setAmount(e.target.value)}
                     placeholder="0.00"
-                    className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                    className="flex-1 px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
                   />
+                </div>
+                {manualHkdPreview !== null && (
+                  <p className="text-[11px] text-emerald-400 mt-1 tabular-nums">
+                    實時匯率換算：≈ HK${manualHkdPreview.toFixed(2)}（1 {txCurrency} ={' '}
+                    {getRateToHkd(txCurrency, rates).toFixed(4)} HKD）
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">帳戶</label>
+                  <select
+                    value={txAccountId}
+                    onChange={(e) => handleSelectManualAccount(e.target.value)}
+                    className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="">不指定帳戶</option>
+                    {accounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.currency})
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">日期</label>
@@ -1027,7 +1334,7 @@ export default function Dashboard({ session }) {
                     required
                     value={txDate}
                     onChange={(e) => setTxDate(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                    className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
                   />
                 </div>
               </div>
@@ -1039,7 +1346,7 @@ export default function Dashboard({ session }) {
                   required
                   value={merchant}
                   onChange={(e) => setMerchant(e.target.value)}
-                  placeholder="例如：Starbucks 咖啡、地鐵儲值"
+                  placeholder="例如：Starbucks 咖啡、東京拉麵"
                   className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
                 />
               </div>
@@ -1094,7 +1401,7 @@ export default function Dashboard({ session }) {
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-white">每月總預算上限</h3>
+              <h3 className="text-base font-bold text-white">每月總預算上限 (HKD)</h3>
               <button
                 onClick={() => setShowBudgetModal(false)}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer"
@@ -1103,7 +1410,7 @@ export default function Dashboard({ session }) {
               </button>
             </div>
             <p className="text-xs text-slate-400">
-              設定後將自動套用至每個月（零維護成本，不需每月重複設定）。
+              設定後將自動套用至每個月，所有外幣消費會依實時匯率折合港幣計入預算。
             </p>
             <form onSubmit={handleSaveBudget} className="space-y-4">
               <input

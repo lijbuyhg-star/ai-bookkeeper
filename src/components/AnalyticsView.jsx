@@ -14,6 +14,7 @@ import {
 } from 'recharts'
 import { Sparkles, Loader2, AlertCircle, CheckCircle2, Lightbulb } from 'lucide-react'
 import { supabase } from '../lib/supabase'
+import { getTxHkdAmount } from '../lib/currency'
 
 const CATEGORY_COLORS = {
   餐飲: '#f59e0b',
@@ -36,19 +37,18 @@ export default function AnalyticsView({
   const [analyzing, setAnalyzing] = useState(false)
   const [analyzeError, setAnalyzeError] = useState('')
 
-  // 切換月份時清空舊月份的分析報告
   useEffect(() => {
     setAiReport(null)
     setAnalyzeError('')
   }, [currentMonth])
 
-  // 1. 圓形圖資料：各支出分類金額與佔比
+  // 1. 圓形圖資料：各支出分類金額與佔比（統一折合 HKD）
   const categoryData = useMemo(() => {
     const map = {}
     for (const tx of transactions) {
       if (tx.type !== 'expense') continue
       const cat = tx.category || '其他'
-      map[cat] = (map[cat] || 0) + Number(tx.amount)
+      map[cat] = (map[cat] || 0) + getTxHkdAmount(tx)
     }
 
     return Object.entries(map)
@@ -61,7 +61,7 @@ export default function AnalyticsView({
       .sort((a, b) => b.value - a.value)
   }, [transactions, totalExpense])
 
-  // 2. 棒形圖資料：當月每日支出與收入對比
+  // 2. 棒形圖資料：當月每日支出與收入對比（統一折合 HKD）
   const dailyBarData = useMemo(() => {
     const [year, month] = currentMonth.split('-').map(Number)
     const daysInMonth = new Date(year, month, 0).getDate()
@@ -75,39 +75,38 @@ export default function AnalyticsView({
     for (const tx of transactions) {
       const entry = dayMap[tx.transaction_date]
       if (!entry) continue
+      const hkdVal = Math.round(getTxHkdAmount(tx) * 100) / 100
       if (tx.type === 'income') {
-        entry.收入 += Number(tx.amount)
+        entry.收入 += hkdVal
       } else {
-        entry.支出 += Number(tx.amount)
+        entry.支出 += hkdVal
       }
     }
 
     return Object.values(dayMap)
   }, [currentMonth, transactions])
 
-  // 呼叫 AI 生成本月財務健康診斷
   const handleRunAiAnalysis = async () => {
     if (analyzing || transactions.length === 0) return
     setAnalyzing(true)
     setAnalyzeError('')
 
     try {
-      // 整理前 5 大消費商戶供 AI 參考
       const merchantMap = {}
       for (const tx of transactions) {
         if (tx.type !== 'expense') continue
-        merchantMap[tx.merchant] = (merchantMap[tx.merchant] || 0) + Number(tx.amount)
+        merchantMap[tx.merchant] = (merchantMap[tx.merchant] || 0) + getTxHkdAmount(tx)
       }
       const topMerchants = Object.entries(merchantMap)
         .sort((a, b) => b[1] - a[1])
         .slice(0, 5)
-        .map(([merchant, amount]) => ({ merchant, amount }))
+        .map(([merchant, amount]) => ({ merchant, amount: Math.round(amount * 100) / 100 }))
 
       const { data, error } = await supabase.functions.invoke('ai-analyze-finances', {
         body: {
           month: currentMonth,
-          totalExpense,
-          totalIncome,
+          totalExpense: Math.round(totalExpense * 100) / 100,
+          totalIncome: Math.round(totalIncome * 100) / 100,
           monthlyBudget,
           categoryBreakdown: categoryData.map(({ name, value, percent }) => ({
             category: name,
@@ -154,7 +153,6 @@ export default function AnalyticsView({
 
   return (
     <div className="space-y-4">
-      {/* 1. AI 財務健康診斷卡片 */}
       <div className="p-4 rounded-3xl bg-gradient-to-br from-slate-900 to-emerald-950/30 border border-emerald-500/25 space-y-3.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -187,7 +185,7 @@ export default function AnalyticsView({
 
         {!aiReport && !analyzing && !analyzeError && (
           <p className="text-xs text-slate-400 leading-relaxed">
-            點擊「生成分析報告」，AI 將根據本月各分類消費佔比、高頻商戶與預算執行情況提供個人化理財建議。
+            點擊「生成分析報告」，AI 將根據本月各分類消費佔比（已自動折合港幣）、高頻商戶與預算執行情況提供個人化理財建議。
           </p>
         )}
 
@@ -232,12 +230,11 @@ export default function AnalyticsView({
         )}
       </div>
 
-      {/* 2. 圓形圖：支出分類佔比 */}
       <div className="p-4 rounded-3xl bg-slate-900 border border-slate-800/80 space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-bold text-white">支出分類佔比（圓形圖）</h3>
+          <h3 className="text-sm font-bold text-white">支出分類佔比（折合 HKD）</h3>
           <span className="text-xs text-slate-400 tabular-nums">
-            總支出 ${totalExpense.toLocaleString()}
+            總支出 HK${Math.round(totalExpense).toLocaleString()}
           </span>
         </div>
 
@@ -263,7 +260,7 @@ export default function AnalyticsView({
                     ))}
                   </Pie>
                   <Tooltip
-                    formatter={(value) => [`$${Number(value).toLocaleString()}`, '金額']}
+                    formatter={(value) => [`HK$${Number(value).toLocaleString()}`, '金額']}
                     contentStyle={{
                       backgroundColor: '#0f172a',
                       borderColor: '#1e293b',
@@ -276,7 +273,6 @@ export default function AnalyticsView({
               </ResponsiveContainer>
             </div>
 
-            {/* 分類圖例明細 */}
             <div className="space-y-2">
               {categoryData.map((item) => (
                 <div key={item.name} className="flex items-center justify-between text-xs">
@@ -298,10 +294,9 @@ export default function AnalyticsView({
         )}
       </div>
 
-      {/* 3. 棒形圖：每日收支對比 */}
       <div className="p-4 rounded-3xl bg-slate-900 border border-slate-800/80 space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-sm font-bold text-white">每日收支趨勢（棒形圖）</h3>
+          <h3 className="text-sm font-bold text-white">每日收支趨勢（折合 HKD）</h3>
           <div className="flex items-center gap-3 text-[11px]">
             <span className="flex items-center gap-1 text-rose-400">
               <span className="w-2 h-2 rounded-xs bg-rose-500" />
@@ -331,7 +326,7 @@ export default function AnalyticsView({
                 tickLine={false}
               />
               <Tooltip
-                formatter={(value, name) => [`$${Number(value).toLocaleString()}`, name]}
+                formatter={(value, name) => [`HK$${Number(value).toLocaleString()}`, name]}
                 contentStyle={{
                   backgroundColor: '#0f172a',
                   borderColor: '#1e293b',
