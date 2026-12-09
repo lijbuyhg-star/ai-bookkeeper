@@ -446,6 +446,17 @@ export default function LedgerModal({
             {creatingLedger ? '建立中...' : '建立新帳本'}
           </button>
         </form>
+        {/* 5. 登出目前帳號（切換其他用戶登入） */}
+        <div className="pt-2 border-t border-slate-800">
+          <button
+            type="button"
+            onClick={() => supabase.auth.signOut()}
+            className="w-full py-2.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 font-semibold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            登出目前帳號（切換其他用戶登入）
+          </button>
+        </div>
       </div>
     </div>
   )

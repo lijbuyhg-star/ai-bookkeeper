@@ -1,6 +1,6 @@
 // 檔案路徑：ai-bookkeeper/src/components/BudgetAndGoalsModal.jsx
 import { useState, useEffect } from 'react'
-import { X, Target, PiggyBank, Plus, Trash2, Loader2 } from 'lucide-react'
+import { X, Target, PiggyBank, Plus, Trash2, Loader2, AlertCircle } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { CATEGORIES } from '../constants/categories'
 
@@ -23,6 +23,7 @@ export default function BudgetAndGoalsModal({
   onDataChanged
 }) {
   const [tab, setTab] = useState(initialTab)
+  const [errorMsg, setErrorMsg] = useState('')
 
   // 預算表單狀態
   const [totalCapInput, setTotalCapInput] = useState('')
@@ -47,57 +48,80 @@ export default function BudgetAndGoalsModal({
     setCatCapInputs(initialCats)
   }, [monthlyBudget, categoryBudgets])
 
-  // 儲存總預算與分類預算（寫入當前 ledger_id）
+  // 儲存總預算與分類預算
   const handleSaveBudgets = async (e) => {
     e.preventDefault()
-    if (!ledgerId || savingBudgets) return
+    setErrorMsg('')
+    if (!ledgerId) {
+      setErrorMsg('尚未載入帳本，請先重新整理頁面或確認資料庫設定')
+      return
+    }
+    if (savingBudgets) return
+
     setSavingBudgets(true)
     setBudgetSavedMsg(false)
 
-    const entries = [
-      { category: 'TOTAL', amount: Math.max(0, Number(totalCapInput) || 0) },
-      ...CATEGORIES.filter((c) => c.name !== '收入').map((c) => ({
-        category: c.name,
-        amount: Math.max(0, Number(catCapInputs[c.name]) || 0)
-      }))
-    ]
+    try {
+      const entries = [
+        { category: 'TOTAL', amount: Math.max(0, Number(totalCapInput) || 0) },
+        ...CATEGORIES.filter((c) => c.name !== '收入').map((c) => ({
+          category: c.name,
+          amount: Math.max(0, Number(catCapInputs[c.name]) || 0)
+        }))
+      ]
 
-    const { data: existingRows } = await supabase
-      .from('budgets')
-      .select('id, category')
-      .eq('ledger_id', ledgerId)
-      .eq('month', 'DEFAULT')
+      const { data: existingRows, error: fetchErr } = await supabase
+        .from('budgets')
+        .select('id, category')
+        .eq('ledger_id', ledgerId)
+        .eq('month', 'DEFAULT')
 
-    const existingMap = {}
-    for (const r of existingRows || []) {
-      existingMap[r.category] = r.id
-    }
+      if (fetchErr) throw new Error(fetchErr.message)
 
-    for (const item of entries) {
-      const existingId = existingMap[item.category]
-      if (existingId) {
-        await supabase.from('budgets').update({ amount: item.amount }).eq('id', existingId)
-      } else if (item.amount > 0) {
-        await supabase.from('budgets').insert({
-          ledger_id: ledgerId,
-          user_id: userId,
-          month: 'DEFAULT',
-          category: item.category,
-          amount: item.amount
-        })
+      const existingMap = {}
+      for (const r of existingRows || []) {
+        existingMap[r.category] = r.id
       }
-    }
 
-    setSavingBudgets(false)
-    setBudgetSavedMsg(true)
-    onDataChanged()
-    setTimeout(() => setBudgetSavedMsg(false), 2000)
+      for (const item of entries) {
+        const existingId = existingMap[item.category]
+        if (existingId) {
+          const { error: updErr } = await supabase
+            .from('budgets')
+            .update({ amount: item.amount })
+            .eq('id', existingId)
+          if (updErr) throw new Error(updErr.message)
+        } else if (item.amount > 0) {
+          const { error: insErr } = await supabase.from('budgets').insert({
+            ledger_id: ledgerId,
+            user_id: userId,
+            month: 'DEFAULT',
+            category: item.category,
+            amount: item.amount
+          })
+          if (insErr) throw new Error(insErr.message)
+        }
+      }
+
+      setBudgetSavedMsg(true)
+      onDataChanged()
+      setTimeout(() => setBudgetSavedMsg(false), 2000)
+    } catch (err) {
+      setErrorMsg('儲存預算失敗：' + (err.message || '未知錯誤'))
+    } finally {
+      setSavingBudgets(false)
+    }
   }
 
   // 新增存錢目標
   const handleCreateGoal = async (e) => {
     e.preventDefault()
-    if (!goalName.trim() || !goalTarget || Number(goalTarget) <= 0 || !ledgerId) return
+    setErrorMsg('')
+    if (!ledgerId) {
+      setErrorMsg('尚未載入帳本，請先重新整理頁面')
+      return
+    }
+    if (!goalName.trim() || !goalTarget || Number(goalTarget) <= 0) return
 
     setCreatingGoal(true)
     const { error } = await supabase.from('savings_goals').insert({
@@ -110,7 +134,9 @@ export default function BudgetAndGoalsModal({
     })
 
     setCreatingGoal(false)
-    if (!error) {
+    if (error) {
+      setErrorMsg('建立存錢目標失敗：' + error.message)
+    } else {
       setGoalName('')
       setGoalTarget('')
       onDataChanged()
@@ -127,7 +153,9 @@ export default function BudgetAndGoalsModal({
       .update({ current_amount: nextAmount })
       .eq('id', goal.id)
 
-    if (!error) {
+    if (error) {
+      setErrorMsg('存入金額失敗：' + error.message)
+    } else {
       setDepositInputs((prev) => ({ ...prev, [goal.id]: '' }))
       onDataChanged()
     }
@@ -145,7 +173,10 @@ export default function BudgetAndGoalsModal({
           <div className="flex items-center gap-1.5 p-1 rounded-xl bg-slate-950 border border-slate-800">
             <button
               type="button"
-              onClick={() => setTab('budgets')}
+              onClick={() => {
+                setTab('budgets')
+                setErrorMsg('')
+              }}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
                 tab === 'budgets'
                   ? 'bg-emerald-500 text-slate-950'
@@ -157,7 +188,10 @@ export default function BudgetAndGoalsModal({
             </button>
             <button
               type="button"
-              onClick={() => setTab('goals')}
+              onClick={() => {
+                setTab('goals')
+                setErrorMsg('')
+              }}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
                 tab === 'goals'
                   ? 'bg-amber-400 text-slate-950'
@@ -177,6 +211,13 @@ export default function BudgetAndGoalsModal({
           </button>
         </div>
 
+        {errorMsg && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-300 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
         {tab === 'budgets' ? (
           <form onSubmit={handleSaveBudgets} className="space-y-4">
             <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-1.5">
@@ -186,7 +227,7 @@ export default function BudgetAndGoalsModal({
               <input
                 type="number"
                 min="0"
-                step="100"
+                step="any"
                 value={totalCapInput}
                 onChange={(e) => setTotalCapInput(e.target.value)}
                 placeholder="例如：15000（留空代表不設限）"
@@ -206,7 +247,7 @@ export default function BudgetAndGoalsModal({
                     <input
                       type="number"
                       min="0"
-                      step="50"
+                      step="any"
                       value={catCapInputs[c.name] || ''}
                       onChange={(e) =>
                         setCatCapInputs((prev) => ({ ...prev, [c.name]: e.target.value }))
@@ -229,7 +270,6 @@ export default function BudgetAndGoalsModal({
           </form>
         ) : (
           <div className="space-y-4">
-            {/* 現有存錢目標列表 */}
             <div className="space-y-2.5">
               {savingsGoals.map((g) => {
                 const current = Number(g.current_amount || 0)
@@ -275,7 +315,8 @@ export default function BudgetAndGoalsModal({
                       </button>
                       <input
                         type="number"
-                        min="1"
+                        min="0.01"
+                        step="any"
                         placeholder="自訂金額"
                         value={depositInputs[g.id] || ''}
                         onChange={(e) =>
@@ -296,7 +337,6 @@ export default function BudgetAndGoalsModal({
               })}
             </div>
 
-            {/* 新增存錢目標 */}
             <form
               onSubmit={handleCreateGoal}
               className="p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-3"
@@ -317,6 +357,7 @@ export default function BudgetAndGoalsModal({
                 <input
                   type="number"
                   min="1"
+                  step="any"
                   required
                   value={goalTarget}
                   onChange={(e) => setGoalTarget(e.target.value)}
