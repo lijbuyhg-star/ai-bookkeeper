@@ -1133,7 +1133,7 @@ export default function Dashboard({ session }) {
           />
         )}
 
-        {/* 分頁三：圓形圖、棒形圖與 AI 分析 */}
+        {/* 分頁三：AI 未來預測折線圖、圓形圖、棒形圖與 AI 分析 */}
         {activeTab === 'charts' && (
           <AnalyticsView
             currentMonth={currentMonth}
@@ -1141,6 +1141,12 @@ export default function Dashboard({ session }) {
             totalExpense={totalExpense}
             totalIncome={totalIncome}
             monthlyBudget={monthlyBudget}
+            totalNetAssetHkd={accounts.reduce((sum, acc) => {
+              const bal = accountBalances[acc.id] ?? Number(acc.initial_balance || 0)
+              return sum + convertCurrency(bal, acc.currency, 'HKD', rates)
+            }, 0)}
+            hasAccounts={accounts.length > 0}
+            savingsGoals={savingsGoals}
           />
         )}
       </div>
