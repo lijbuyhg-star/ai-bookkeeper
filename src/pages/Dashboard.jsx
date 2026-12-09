@@ -25,7 +25,12 @@ import {
   Wallet,
   PiggyBank,
   Search,
-  Download
+  Download,
+  Pencil,
+  TrendingUp,
+  TrendingDown,
+  Users,
+  ChevronDown
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { extractTextFromPdf } from '../lib/pdfParser'
@@ -34,6 +39,7 @@ import CalendarView from '../components/CalendarView'
 import AnalyticsView from '../components/AnalyticsView'
 import AccountsModal from '../components/AccountsModal'
 import BudgetAndGoalsModal from '../components/BudgetAndGoalsModal'
+import LedgerModal from '../components/LedgerModal'
 import {
   SUPPORTED_CURRENCIES,
   fetchLiveRates,
@@ -57,10 +63,23 @@ const GOAL_BAR_COLORS = {
   violet: 'bg-violet-500'
 }
 
+function getAdjacentMonth(ym, offset) {
+  const [year, month] = ym.split('-').map(Number)
+  const target = new Date(year, month - 1 + offset, 1)
+  return `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}`
+}
+
 export default function Dashboard({ session }) {
+  // 多用戶帳本空間狀態
+  const [ledgers, setLedgers] = useState([])
+  const [activeLedgerId, setActiveLedgerId] = useState('')
+  const [currentUserNickname, setCurrentUserNickname] = useState('')
+  const [showLedgerModal, setShowLedgerModal] = useState(false)
+
   const [currentMonth, setCurrentMonth] = useState(getCurrentMonthLocal())
   const [activeTab, setActiveTab] = useState('list')
   const [transactions, setTransactions] = useState([])
+  const [prevMonthExpense, setPrevMonthExpense] = useState(0)
   const [monthlyBudget, setMonthlyBudget] = useState(0)
   const [categoryBudgets, setCategoryBudgets] = useState({})
   const [savingsGoals, setSavingsGoals] = useState([])
@@ -88,10 +107,22 @@ export default function Dashboard({ session }) {
   const [aiParsing, setAiParsing] = useState(false)
   const [aiFeedback, setAiFeedback] = useState(null)
 
-  // 手動記帳彈窗與互動狀態
+  // 手動記帳與編輯記帳彈窗狀態
   const [showAddModal, setShowAddModal] = useState(false)
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
   const [submitting, setSubmitting] = useState(false)
+
+  // 編輯現有交易紀錄狀態
+  const [editingTx, setEditingTx] = useState(null)
+  const [editType, setEditType] = useState('expense')
+  const [editMerchant, setEditMerchant] = useState('')
+  const [editAmount, setEditAmount] = useState('')
+  const [editCurrency, setEditCurrency] = useState('HKD')
+  const [editAccountId, setEditAccountId] = useState('')
+  const [editCategory, setEditCategory] = useState('餐飲')
+  const [editDate, setEditDate] = useState('')
+  const [editNote, setEditNote] = useState('')
+  const [updatingTx, setUpdatingTx] = useState(false)
 
   // PDF 月結單解析與預覽匯入狀態
   const [showPdfModal, setShowPdfModal] = useState(false)
@@ -127,6 +158,89 @@ export default function Dashboard({ session }) {
   const [txDate, setTxDate] = useState(getTodayLocal())
   const [note, setNote] = useState('')
 
+  // 載入當前用戶所屬的所有帳本空間
+  const fetchUserLedgers = useCallback(
+    async (preferredId = null) => {
+      const { data: memberRows, error } = await supabase
+        .from('ledger_members')
+        .select('ledger_id, display_name, role, ledgers(id, name, invite_code, owner_id)')
+        .eq('user_id', session.user.id)
+
+      if (error) return
+
+      let list = (memberRows || [])
+        .filter((r) => r.ledgers)
+        .map((r) => ({
+          id: r.ledgers.id,
+          name: r.ledgers.name,
+          invite_code: r.ledgers.invite_code,
+          owner_id: r.ledgers.owner_id,
+          role: r.role,
+          display_name: r.display_name
+        }))
+
+      // 若為極端情況尚未有預設帳本，自動補建一個
+      if (list.length === 0) {
+        const defaultName = (session.user.email || '用戶').split('@')[0]
+        const { data: created } = await supabase
+          .from('ledgers')
+          .insert({ name: '我的個人帳本', owner_id: session.user.id })
+          .select()
+          .single()
+
+        if (created) {
+          await supabase.from('ledger_members').insert({
+            ledger_id: created.id,
+            user_id: session.user.id,
+            display_name: defaultName,
+            role: 'owner'
+          })
+          list = [
+            {
+              id: created.id,
+              name: created.name,
+              invite_code: created.invite_code,
+              owner_id: created.owner_id,
+              role: 'owner',
+              display_name: defaultName
+            }
+          ]
+        }
+      }
+
+      setLedgers(list)
+      if (list.length > 0) {
+        const storageKey = `ai_bookkeeper_ledger_${session.user.id}`
+        const savedId = preferredId || localStorage.getItem(storageKey)
+        const target = list.find((l) => l.id === savedId) || list[0]
+        setActiveLedgerId(target.id)
+        setCurrentUserNickname(
+          target.display_name || (session.user.email || '成員').split('@')[0]
+        )
+        localStorage.setItem(storageKey, target.id)
+      }
+    },
+    [session.user.id, session.user.email]
+  )
+
+  useEffect(() => {
+    fetchUserLedgers()
+  }, [fetchUserLedgers])
+
+  const handleSwitchLedger = (ledgerId) => {
+    const target = ledgers.find((l) => l.id === ledgerId)
+    if (!target) return
+    setActiveLedgerId(target.id)
+    setCurrentUserNickname(target.display_name || (session.user.email || '成員').split('@')[0])
+    localStorage.setItem(`ai_bookkeeper_ledger_${session.user.id}`, target.id)
+    setAiAccountId('')
+    setTxAccountId('')
+    setPdfAccountId('')
+    setCsvAccountId('')
+    setSearchQuery('')
+    setFilterCategory('ALL')
+  }
+
   // 初始化載入實時匯率
   const loadRates = useCallback(async (force = false) => {
     if (force) setRefreshingRates(true)
@@ -140,53 +254,81 @@ export default function Dashboard({ session }) {
     loadRates(false)
   }, [loadRates])
 
-  // 載入所有帳戶、累計交易與存錢目標
+  // 載入當前帳本的所有帳戶、累計交易與存錢目標
   const fetchAccountsAndGoals = useCallback(async () => {
+    if (!activeLedgerId) return
     const [accRes, allTxRes, goalsRes] = await Promise.all([
-      supabase.from('accounts').select('*').order('created_at', { ascending: true }),
-      supabase.from('transactions').select('account_id, amount, type, currency, exchange_rate'),
-      supabase.from('savings_goals').select('*').order('created_at', { ascending: true })
+      supabase
+        .from('accounts')
+        .select('*')
+        .eq('ledger_id', activeLedgerId)
+        .order('created_at', { ascending: true }),
+      supabase
+        .from('transactions')
+        .select('account_id, amount, type, currency, exchange_rate')
+        .eq('ledger_id', activeLedgerId),
+      supabase
+        .from('savings_goals')
+        .select('*')
+        .eq('ledger_id', activeLedgerId)
+        .order('created_at', { ascending: true })
     ])
 
-    if (!accRes.error && accRes.data) {
-      setAccounts(accRes.data)
-    }
-    if (!allTxRes.error && allTxRes.data) {
-      setAllTxForBalances(allTxRes.data)
-    }
-    if (!goalsRes.error && goalsRes.data) {
-      setSavingsGoals(goalsRes.data)
-    }
-  }, [])
+    if (!accRes.error && accRes.data) setAccounts(accRes.data)
+    if (!allTxRes.error && allTxRes.data) setAllTxForBalances(allTxRes.data)
+    if (!goalsRes.error && goalsRes.data) setSavingsGoals(goalsRes.data)
+  }, [activeLedgerId])
 
   useEffect(() => {
     fetchAccountsAndGoals()
   }, [fetchAccountsAndGoals])
 
-  // 載入指定月份的交易紀錄、總預算與各分類模組預算
+  // 載入指定月份與當前帳本的交易紀錄、上月支出基準與預算
   const fetchMonthData = useCallback(async () => {
+    if (!activeLedgerId) return
     setLoading(true)
     const [year, month] = currentMonth.split('-').map(Number)
     const startDate = `${currentMonth}-01`
     const lastDay = new Date(year, month, 0).getDate()
     const endDate = `${currentMonth}-${String(lastDay).padStart(2, '0')}`
 
-    const [txRes, budgetRes] = await Promise.all([
+    const prevMonth = getAdjacentMonth(currentMonth, -1)
+    const [pYear, pMonth] = prevMonth.split('-').map(Number)
+    const prevStart = `${prevMonth}-01`
+    const prevEnd = `${prevMonth}-${String(new Date(pYear, pMonth, 0).getDate()).padStart(2, '0')}`
+
+    const [txRes, prevTxRes, budgetRes] = await Promise.all([
       supabase
         .from('transactions')
         .select('*')
+        .eq('ledger_id', activeLedgerId)
         .gte('transaction_date', startDate)
         .lte('transaction_date', endDate)
         .order('transaction_date', { ascending: false })
         .order('created_at', { ascending: false }),
       supabase
+        .from('transactions')
+        .select('amount, type, currency, exchange_rate')
+        .eq('ledger_id', activeLedgerId)
+        .gte('transaction_date', prevStart)
+        .lte('transaction_date', prevEnd),
+      supabase
         .from('budgets')
         .select('*')
+        .eq('ledger_id', activeLedgerId)
         .in('month', ['DEFAULT', currentMonth])
     ])
 
-    if (!txRes.error && txRes.data) {
-      setTransactions(txRes.data)
+    if (!txRes.error && txRes.data) setTransactions(txRes.data)
+
+    if (!prevTxRes.error && prevTxRes.data) {
+      const prevExp = prevTxRes.data.reduce((sum, t) => {
+        if (t.type === 'income') return sum
+        return sum + getTxHkdAmount(t)
+      }, 0)
+      setPrevMonthExpense(prevExp)
+    } else {
+      setPrevMonthExpense(0)
     }
 
     if (!budgetRes.error && budgetRes.data) {
@@ -209,11 +351,16 @@ export default function Dashboard({ session }) {
     }
 
     setLoading(false)
-  }, [currentMonth])
+  }, [currentMonth, activeLedgerId])
 
   useEffect(() => {
     fetchMonthData()
   }, [fetchMonthData])
+
+  const activeLedger = useMemo(
+    () => ledgers.find((l) => l.id === activeLedgerId) || null,
+    [ledgers, activeLedgerId]
+  )
 
   const accountsMap = useMemo(() => {
     const map = {}
@@ -243,26 +390,33 @@ export default function Dashboard({ session }) {
         deltaInAccCurrency = convertCurrency(hkdVal, 'HKD', accCurr, rates)
       }
 
-      if (tx.type === 'income') {
-        balances[acc.id] += deltaInAccCurrency
-      } else {
-        balances[acc.id] -= deltaInAccCurrency
-      }
+      if (tx.type === 'income') balances[acc.id] += deltaInAccCurrency
+      else balances[acc.id] -= deltaInAccCurrency
     }
 
     return balances
   }, [accounts, accountsMap, allTxForBalances, rates])
 
+  const totalNetAssetHkd = useMemo(() => {
+    return accounts.reduce((sum, acc) => {
+      const bal = accountBalances[acc.id] ?? Number(acc.initial_balance || 0)
+      return sum + convertCurrency(bal, acc.currency, 'HKD', rates)
+    }, 0)
+  }, [accounts, accountBalances, rates])
+
   const shiftMonth = (offset) => {
-    const [year, month] = currentMonth.split('-').map(Number)
-    const target = new Date(year, month - 1 + offset, 1)
-    const nextStr = `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}`
-    setCurrentMonth(nextStr)
+    setCurrentMonth((prev) => getAdjacentMonth(prev, offset))
     setConfirmDeleteId(null)
   }
 
-  // 計算本月總支出、總收入與各分類支出（統一折合 HKD）
-  const { totalExpense, totalIncome, categoryExpenses } = useMemo(() => {
+  const {
+    totalExpense,
+    totalIncome,
+    netBalance,
+    savingsRate,
+    momPercent,
+    categoryExpenses
+  } = useMemo(() => {
     let exp = 0
     let inc = 0
     const catExp = {}
@@ -278,23 +432,34 @@ export default function Dashboard({ session }) {
       }
     }
 
-    return { totalExpense: exp, totalIncome: inc, categoryExpenses: catExp }
-  }, [transactions])
+    const net = inc - exp
+    const sRate = inc > 0 ? Math.round((net / inc) * 100) : null
+    const mom =
+      prevMonthExpense > 0
+        ? Math.round(((exp - prevMonthExpense) / prevMonthExpense) * 100)
+        : null
 
-  // 依關鍵字與分類篩選明細
+    return {
+      totalExpense: exp,
+      totalIncome: inc,
+      netBalance: net,
+      savingsRate: sRate,
+      momPercent: mom,
+      categoryExpenses: catExp
+    }
+  }, [transactions, prevMonthExpense])
+
   const isFiltering = filterCategory !== 'ALL' || searchQuery.trim() !== ''
 
   const filteredTransactions = useMemo(() => {
     const kw = searchQuery.trim().toLowerCase()
     return transactions.filter((tx) => {
-      if (filterCategory !== 'ALL' && tx.category !== filterCategory) {
-        return false
-      }
+      if (filterCategory !== 'ALL' && tx.category !== filterCategory) return false
       if (!kw) return true
       const accName = tx.account_id ? accountsMap[tx.account_id]?.name || '' : ''
       const haystack = `${tx.merchant || ''} ${tx.note || ''} ${tx.category || ''} ${
         tx.transaction_date || ''
-      } ${accName}`.toLowerCase()
+      } ${accName} ${tx.created_by_name || ''}`.toLowerCase()
       return haystack.includes(kw)
     })
   }, [transactions, filterCategory, searchQuery, accountsMap])
@@ -310,7 +475,7 @@ export default function Dashboard({ session }) {
     return { exp, inc }
   }, [filteredTransactions])
 
-  // 匯出 CSV 帳單備份（UTF-8 BOM，支援 Excel 與 Numbers）
+  // 匯出 CSV 帳單備份（含記帳成員欄位）
   const handleExportCsv = () => {
     if (filteredTransactions.length === 0) return
 
@@ -335,6 +500,7 @@ export default function Dashboard({ session }) {
       '幣種',
       '折合HKD',
       '帳戶',
+      '記帳成員',
       '來源',
       '備註'
     ]
@@ -354,6 +520,7 @@ export default function Dashboard({ session }) {
         txCurr,
         hkdVal,
         accName,
+        tx.created_by_name || '',
         srcLabel,
         tx.note || ''
       ]
@@ -365,8 +532,9 @@ export default function Dashboard({ session }) {
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
 
+    const ledgerTag = activeLedger ? `_${activeLedger.name}` : ''
     const filterTag = filterCategory !== 'ALL' ? `_${filterCategory}` : ''
-    const fileName = `AI記帳明細_${currentMonth}${filterTag}.csv`
+    const fileName = `AI記帳明細${ledgerTag}_${currentMonth}${filterTag}.csv`
 
     const link = document.createElement('a')
     link.href = url
@@ -398,10 +566,70 @@ export default function Dashboard({ session }) {
     }
   }
 
-  // AI 自然語言一句話記帳處理
+  // ==================== 編輯現有交易紀錄 ====================
+  const openEditModal = (tx) => {
+    setConfirmDeleteId(null)
+    setEditingTx(tx)
+    setEditType(tx.type === 'income' ? 'income' : 'expense')
+    setEditMerchant(tx.merchant || '')
+    setEditAmount(String(tx.amount ?? ''))
+    setEditCurrency((tx.currency || 'HKD').toUpperCase())
+    setEditAccountId(tx.account_id || '')
+    setEditCategory(tx.category && tx.category !== '收入' ? tx.category : '餐飲')
+    setEditDate(tx.transaction_date || getTodayLocal())
+    setEditNote(tx.note || '')
+  }
+
+  const handleSelectEditAccount = (accId) => {
+    setEditAccountId(accId)
+    if (accId && accountsMap[accId]) {
+      setEditCurrency(accountsMap[accId].currency || 'HKD')
+    }
+  }
+
+  const handleUpdateTransaction = async (e) => {
+    e.preventDefault()
+    if (!editingTx || !editMerchant.trim() || !editAmount || Number(editAmount) <= 0) return
+
+    setUpdatingTx(true)
+    const rateToHkd = getRateToHkd(editCurrency, rates)
+
+    const { error } = await supabase
+      .from('transactions')
+      .update({
+        transaction_date: editDate,
+        merchant: editMerchant.trim(),
+        amount: Number(editAmount),
+        currency: editCurrency,
+        exchange_rate: rateToHkd,
+        account_id: editAccountId || null,
+        type: editType,
+        category: editType === 'income' ? '收入' : editCategory,
+        note: editNote.trim() || null
+      })
+      .eq('id', editingTx.id)
+
+    setUpdatingTx(false)
+    if (!error) {
+      const updatedMonth = editDate.slice(0, 7)
+      setEditingTx(null)
+      fetchAccountsAndGoals()
+      if (updatedMonth && updatedMonth !== currentMonth) {
+        setCurrentMonth(updatedMonth)
+      } else {
+        fetchMonthData()
+      }
+      setAiFeedback({
+        type: 'success',
+        text: `已更新交易紀錄：${editMerchant.trim()}`
+      })
+    }
+  }
+
+  // ==================== AI 自然語言一句話記帳處理 ====================
   const handleAiQuickAdd = async (e) => {
     e.preventDefault()
-    if (!aiInput.trim() || aiParsing) return
+    if (!aiInput.trim() || aiParsing || !activeLedgerId) return
 
     setAiParsing(true)
     setAiFeedback(null)
@@ -431,9 +659,7 @@ export default function Dashboard({ session }) {
         throw new Error(realMessage)
       }
 
-      if (data?.error) {
-        throw new Error(data.error)
-      }
+      if (data?.error) throw new Error(data.error)
 
       const parsedItems = data?.transactions || []
       if (parsedItems.length === 0) {
@@ -449,6 +675,8 @@ export default function Dashboard({ session }) {
         const curr = (item.currency || defaultCurr || 'HKD').toUpperCase()
         const rateToHkd = getRateToHkd(curr, rates)
         return {
+          ledger_id: activeLedgerId,
+          created_by_name: currentUserNickname,
           transaction_date: item.transaction_date || getTodayLocal(),
           merchant: String(item.merchant || '未命名項目').trim(),
           amount: Math.abs(Number(item.amount) || 0),
@@ -463,9 +691,7 @@ export default function Dashboard({ session }) {
       })
 
       const { error: insertError } = await supabase.from('transactions').insert(rowsToInsert)
-      if (insertError) {
-        throw new Error('儲存資料庫失敗：' + insertError.message)
-      }
+      if (insertError) throw new Error('儲存資料庫失敗：' + insertError.message)
 
       const summaryText = rowsToInsert
         .map(
@@ -477,10 +703,7 @@ export default function Dashboard({ session }) {
         )
         .join('、')
 
-      setAiFeedback({
-        type: 'success',
-        text: `已自動記帳：${summaryText}`
-      })
+      setAiFeedback({ type: 'success', text: `已自動記帳：${summaryText}` })
       setAiInput('')
 
       fetchAccountsAndGoals()
@@ -491,10 +714,7 @@ export default function Dashboard({ session }) {
         fetchMonthData()
       }
     } catch (err) {
-      setAiFeedback({
-        type: 'error',
-        text: err.message || 'AI 記帳發生異常，請稍後再試'
-      })
+      setAiFeedback({ type: 'error', text: err.message || 'AI 記帳發生異常，請稍後再試' })
     } finally {
       setAiParsing(false)
     }
@@ -540,10 +760,7 @@ export default function Dashboard({ session }) {
         )
 
         const { data, error } = await supabase.functions.invoke('ai-parse-statement', {
-          body: {
-            statementText: chunks[i],
-            today: getTodayLocal()
-          }
+          body: { statementText: chunks[i], today: getTodayLocal() }
         })
 
         if (error) {
@@ -559,10 +776,7 @@ export default function Dashboard({ session }) {
           throw new Error(realMessage)
         }
 
-        if (data?.error) {
-          throw new Error(data.error)
-        }
-
+        if (data?.error) throw new Error(data.error)
         if (Array.isArray(data?.transactions)) {
           allExtracted = allExtracted.concat(data.transactions)
         }
@@ -632,7 +846,7 @@ export default function Dashboard({ session }) {
 
   const handleConfirmPdfImport = async () => {
     const selectedItems = pdfPreviewList.filter((item) => item.checked && item.amount > 0)
-    if (selectedItems.length === 0) return
+    if (selectedItems.length === 0 || !activeLedgerId) return
 
     setPdfImporting(true)
     setPdfError('')
@@ -642,6 +856,8 @@ export default function Dashboard({ session }) {
     const rateToHkd = getRateToHkd(importCurr, rates)
 
     const rowsToInsert = selectedItems.map((item) => ({
+      ledger_id: activeLedgerId,
+      created_by_name: currentUserNickname,
       transaction_date: item.transaction_date,
       merchant: item.merchant,
       amount: item.amount,
@@ -742,7 +958,7 @@ export default function Dashboard({ session }) {
 
   const handleConfirmCsvImport = async () => {
     const selectedItems = csvPreviewList.filter((item) => item.checked && item.amount > 0)
-    if (selectedItems.length === 0) return
+    if (selectedItems.length === 0 || !activeLedgerId) return
 
     setCsvImporting(true)
     setCsvError('')
@@ -752,6 +968,8 @@ export default function Dashboard({ session }) {
       csvPlatform === 'wechat' ? '微信支付' : csvPlatform === 'alipay' ? '支付寶' : 'CSV帳單'
 
     const rowsToInsert = selectedItems.map((item) => ({
+      ledger_id: activeLedgerId,
+      created_by_name: currentUserNickname,
       transaction_date: item.transaction_date,
       merchant: item.merchant,
       amount: item.amount,
@@ -790,12 +1008,14 @@ export default function Dashboard({ session }) {
   // 手動儲存新增的交易紀錄
   const handleAddTransaction = async (e) => {
     e.preventDefault()
-    if (!merchant.trim() || !amount || Number(amount) <= 0) return
+    if (!merchant.trim() || !amount || Number(amount) <= 0 || !activeLedgerId) return
 
     setSubmitting(true)
     const rateToHkd = getRateToHkd(txCurrency, rates)
 
     const { error } = await supabase.from('transactions').insert({
+      ledger_id: activeLedgerId,
+      created_by_name: currentUserNickname,
       transaction_date: txDate,
       merchant: merchant.trim(),
       amount: Number(amount),
@@ -838,13 +1058,49 @@ export default function Dashboard({ session }) {
     txCurrency !== 'HKD' && Number(amount) > 0
       ? Number(amount) * getRateToHkd(txCurrency, rates)
       : null
+  const editHkdPreview =
+    editCurrency !== 'HKD' && Number(editAmount) > 0
+      ? Number(editAmount) * getRateToHkd(editCurrency, rates)
+      : null
 
   const activeCategoryBudgetEntries = Object.entries(categoryBudgets)
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-28">
-      <div className="max-w-md mx-auto px-4 pt-5 space-y-4">
-        {/* 頂部導覽與月份切換 */}
+      <div className="max-w-md mx-auto px-4 pt-4 space-y-4">
+        {/* 多用戶帳本空間切換頂欄 */}
+        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-slate-900/90 border border-slate-800/90">
+          <button
+            type="button"
+            onClick={() => setShowLedgerModal(true)}
+            className="flex items-center gap-2 min-w-0 text-left hover:opacity-90 transition cursor-pointer"
+          >
+            <div className="w-7 h-7 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+              <Users className="w-3.5 h-3.5 text-emerald-400" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1">
+                <span className="text-xs font-bold text-white truncate max-w-[140px]">
+                  {activeLedger?.name || '載入帳本中...'}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              </div>
+              <p className="text-[10px] text-slate-400 truncate">
+                記帳身份：{currentUserNickname}
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowLedgerModal(true)}
+            className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/50 text-[11px] font-medium text-emerald-300 shrink-0 transition cursor-pointer"
+          >
+            切換 / 邀請共享
+          </button>
+        </div>
+
+        {/* 月份切換與功能按鈕列 */}
         <header className="flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-xl p-1">
             <button
@@ -904,14 +1160,25 @@ export default function Dashboard({ session }) {
         {/* 多帳戶資產橫向卡片列 */}
         <section className="space-y-2">
           <div className="flex items-center justify-between px-1">
-            <span className="text-[11px] font-semibold text-slate-400 flex items-center gap-1.5">
-              <Wallet className="w-3.5 h-3.5 text-emerald-400" />
-              我的帳戶資產
-            </span>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[11px] font-semibold text-slate-400 flex items-center gap-1.5 shrink-0">
+                <Wallet className="w-3.5 h-3.5 text-emerald-400" />
+                帳本帳戶資產
+              </span>
+              {accounts.length > 0 && (
+                <span
+                  className={`text-[11px] font-bold tabular-nums truncate ${
+                    totalNetAssetHkd < 0 ? 'text-rose-400' : 'text-emerald-300'
+                  }`}
+                >
+                  總淨資產 ≈ HK${Math.round(totalNetAssetHkd).toLocaleString()}
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setShowAccountsModal(true)}
-              className="text-[11px] font-medium text-emerald-400 hover:underline cursor-pointer"
+              className="text-[11px] font-medium text-emerald-400 hover:underline shrink-0 cursor-pointer"
             >
               管理帳戶 / 匯率 →
             </button>
@@ -1021,11 +1288,29 @@ export default function Dashboard({ session }) {
           )}
         </section>
 
-        {/* 本月收支、總預算與模組化分類預算總覽卡片 */}
+        {/* 本月收支總結卡片 */}
         <section className="p-5 rounded-3xl bg-gradient-to-br from-slate-900 to-slate-900/70 border border-slate-800/80 shadow-lg space-y-4">
-          <div className="flex items-end justify-between">
+          <div className="flex items-start justify-between gap-2">
             <div>
-              <p className="text-xs text-slate-400">本月總支出（折合 HKD）</p>
+              <div className="flex items-center gap-2">
+                <p className="text-xs text-slate-400">本月總支出（折合 HKD）</p>
+                {momPercent !== null && (
+                  <span
+                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums ${
+                      momPercent <= 0
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-rose-500/15 text-rose-300'
+                    }`}
+                  >
+                    {momPercent <= 0 ? (
+                      <TrendingDown className="w-3 h-3" />
+                    ) : (
+                      <TrendingUp className="w-3 h-3" />
+                    )}
+                    較上月 {momPercent > 0 ? `+${momPercent}%` : `${momPercent}%`}
+                  </span>
+                )}
+              </div>
               <p className="text-3xl font-bold text-white tracking-tight mt-1 tabular-nums">
                 HK$
                 {totalExpense.toLocaleString('en-US', {
@@ -1034,16 +1319,48 @@ export default function Dashboard({ session }) {
                 })}
               </p>
             </div>
-            <div className="text-right">
-              <p className="text-xs text-slate-400">本月收入</p>
-              <p className="text-sm font-semibold text-emerald-400 mt-0.5 tabular-nums">
-                +HK$
-                {totalIncome.toLocaleString('en-US', {
-                  minimumFractionDigits: 0,
-                  maximumFractionDigits: 2
-                })}
-              </p>
+
+            <div className="text-right space-y-1">
+              <div>
+                <p className="text-[11px] text-slate-400">本月收入</p>
+                <p className="text-sm font-semibold text-emerald-400 tabular-nums">
+                  +HK$
+                  {totalIncome.toLocaleString('en-US', {
+                    minimumFractionDigits: 0,
+                    maximumFractionDigits: 2
+                  })}
+                </p>
+              </div>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between px-3 py-2 rounded-2xl bg-slate-950/75 border border-slate-800/80 text-xs">
+            <div className="flex items-center gap-1.5 tabular-nums">
+              <span className="text-slate-400">本月淨結餘：</span>
+              <span
+                className={`font-bold ${
+                  netBalance >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {netBalance >= 0 ? '+' : '-'}HK${Math.abs(Math.round(netBalance)).toLocaleString()}
+              </span>
+            </div>
+
+            {savingsRate !== null ? (
+              <span
+                className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums ${
+                  savingsRate >= 20
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : savingsRate >= 0
+                    ? 'bg-sky-500/15 text-sky-300'
+                    : 'bg-rose-500/15 text-rose-300'
+                }`}
+              >
+                儲蓄率 {savingsRate}%
+              </span>
+            ) : (
+              <span className="text-[11px] text-slate-500">尚無收入紀錄</span>
+            )}
           </div>
 
           {/* 總預算進度條 */}
@@ -1077,7 +1394,6 @@ export default function Dashboard({ session }) {
             </div>
           </div>
 
-          {/* 模組化分類預算進度條（僅顯示已設定上限的分類） */}
           {activeCategoryBudgetEntries.length > 0 && (
             <div className="pt-3 border-t border-slate-800/80 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -1127,7 +1443,7 @@ export default function Dashboard({ session }) {
           )}
         </section>
 
-        {/* 三大功能分頁切換列：明細 / 日曆 / 圖表分析 */}
+        {/* 三大功能分頁切換列 */}
         <nav className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-900 border border-slate-800/80">
           <button
             type="button"
@@ -1167,7 +1483,7 @@ export default function Dashboard({ session }) {
           </button>
         </nav>
 
-        {/* 分頁一：AI 一句話記帳 + 搜尋篩選 + CSV 備份 + 交易明細列表 */}
+        {/* 分頁一：AI 一句話記帳 + 搜尋篩選 + 交易明細列表 */}
         {activeTab === 'list' && (
           <>
             <section className="space-y-2">
@@ -1254,17 +1570,21 @@ export default function Dashboard({ session }) {
             {/* 交易明細標題、匯出 CSV 備份、關鍵字搜尋與分類篩選 */}
             <section className="space-y-2.5">
               <div className="flex items-center justify-between px-1">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  交易明細 ({filteredTransactions.length}
-                  {isFiltering ? ` / ${transactions.length}` : ''})
-                </h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    交易明細 ({filteredTransactions.length}
+                    {isFiltering ? ` / ${transactions.length}` : ''})
+                  </h2>
+                  {transactions.length > 0 && (
+                    <span className="text-[10px] text-slate-500">點擊項目可修改</span>
+                  )}
+                </div>
 
                 {filteredTransactions.length > 0 && (
                   <button
                     type="button"
                     onClick={handleExportCsv}
                     className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 hover:border-emerald-500/50 text-[11px] font-medium text-slate-300 hover:text-emerald-300 transition cursor-pointer"
-                    title="匯出目前顯示的明細為 CSV 備份檔"
                   >
                     <Download className="w-3 h-3 text-emerald-400" />
                     匯出 CSV
@@ -1272,7 +1592,6 @@ export default function Dashboard({ session }) {
                 )}
               </div>
 
-              {/* 搜尋框與分類篩選按鈕列 */}
               {transactions.length > 0 && (
                 <div className="space-y-2">
                   <div className="relative">
@@ -1281,7 +1600,7 @@ export default function Dashboard({ session }) {
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="搜尋商戶、備註、帳戶或日期..."
+                      placeholder="搜尋商戶、成員暱稱、備註、帳戶或日期..."
                       className="w-full pl-8 pr-8 py-2 rounded-xl bg-slate-900 border border-slate-800/90 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60 transition"
                     />
                     {searchQuery && (
@@ -1289,14 +1608,12 @@ export default function Dashboard({ session }) {
                         type="button"
                         onClick={() => setSearchQuery('')}
                         className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                        aria-label="清除搜尋"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
 
-                  {/* 分類篩選橫向膠囊列 */}
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
                     <button
                       type="button"
@@ -1325,7 +1642,6 @@ export default function Dashboard({ session }) {
                     ))}
                   </div>
 
-                  {/* 篩選狀態統計橫幅 */}
                   {isFiltering && (
                     <div className="px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800/90 flex items-center justify-between text-[11px]">
                       <div className="flex items-center gap-3 tabular-nums">
@@ -1397,7 +1713,8 @@ export default function Dashboard({ session }) {
                     return (
                       <div
                         key={tx.id}
-                        className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800/80 flex items-center justify-between gap-3"
+                        onClick={() => openEditModal(tx)}
+                        className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800/80 hover:border-slate-700 flex items-center justify-between gap-3 transition cursor-pointer"
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <div
@@ -1434,18 +1751,32 @@ export default function Dashboard({ session }) {
                                   <span className="text-sky-400">{accName}</span>
                                 </>
                               )}
+                              {tx.created_by_name && (
+                                <>
+                                  <span>·</span>
+                                  <span className="px-1.5 py-0.2 rounded bg-slate-800 text-[10px] text-emerald-300">
+                                    {tx.created_by_name}
+                                  </span>
+                                </>
+                              )}
                               {tx.note && (
                                 <>
                                   <span>·</span>
-                                  <span className="truncate max-w-[95px]">{tx.note}</span>
+                                  <span className="truncate max-w-[90px]">{tx.note}</span>
                                 </>
                               )}
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
-                          <div className="text-right">
+                        <div
+                          className="flex items-center gap-2 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div
+                            onClick={() => openEditModal(tx)}
+                            className="text-right cursor-pointer"
+                          >
                             <span
                               className={`text-sm font-semibold tabular-nums block ${
                                 isIncome ? 'text-emerald-400' : 'text-white'
@@ -1463,6 +1794,7 @@ export default function Dashboard({ session }) {
 
                           {confirmDeleteId === tx.id ? (
                             <button
+                              type="button"
                               onClick={() => handleDeleteTransaction(tx.id)}
                               className="px-2 py-1 rounded-lg bg-rose-500 text-white text-xs font-medium cursor-pointer"
                             >
@@ -1470,6 +1802,7 @@ export default function Dashboard({ session }) {
                             </button>
                           ) : (
                             <button
+                              type="button"
                               onClick={() => setConfirmDeleteId(tx.id)}
                               className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 transition cursor-pointer"
                               title="刪除"
@@ -1496,7 +1829,7 @@ export default function Dashboard({ session }) {
           />
         )}
 
-        {/* 分頁三：AI 未來預測折線圖、圓形圖、棒形圖與 AI 分析 */}
+        {/* 分頁三：AI 未來預測折線圖、年度總結、商戶排行與圓形圖 */}
         {activeTab === 'charts' && (
           <AnalyticsView
             currentMonth={currentMonth}
@@ -1504,10 +1837,7 @@ export default function Dashboard({ session }) {
             totalExpense={totalExpense}
             totalIncome={totalIncome}
             monthlyBudget={monthlyBudget}
-            totalNetAssetHkd={accounts.reduce((sum, acc) => {
-              const bal = accountBalances[acc.id] ?? Number(acc.initial_balance || 0)
-              return sum + convertCurrency(bal, acc.currency, 'HKD', rates)
-            }, 0)}
+            totalNetAssetHkd={totalNetAssetHkd}
             hasAccounts={accounts.length > 0}
             savingsGoals={savingsGoals}
           />
@@ -1523,10 +1853,26 @@ export default function Dashboard({ session }) {
         <Plus className="w-6 h-6 stroke-[2.5]" />
       </button>
 
+      {/* 多用戶帳本切換與家庭共享彈窗 */}
+      {showLedgerModal && (
+        <LedgerModal
+          onClose={() => setShowLedgerModal(false)}
+          session={session}
+          ledgers={ledgers}
+          activeLedgerId={activeLedgerId}
+          onSelectLedger={(id) => {
+            handleSwitchLedger(id)
+            setShowLedgerModal(false)
+          }}
+          onLedgersChanged={(preferredId) => fetchUserLedgers(preferredId)}
+        />
+      )}
+
       {/* 多帳戶與實時匯率管理彈窗 */}
       {showAccountsModal && (
         <AccountsModal
           onClose={() => setShowAccountsModal(false)}
+          ledgerId={activeLedgerId}
           accounts={accounts}
           accountBalances={accountBalances}
           rates={rates}
@@ -1542,6 +1888,7 @@ export default function Dashboard({ session }) {
         <BudgetAndGoalsModal
           onClose={() => setShowBudgetGoalsModal(false)}
           initialTab={budgetModalInitialTab}
+          ledgerId={activeLedgerId}
           userId={session.user.id}
           monthlyBudget={monthlyBudget}
           categoryBudgets={categoryBudgets}
@@ -1552,6 +1899,165 @@ export default function Dashboard({ session }) {
             fetchAccountsAndGoals()
           }}
         />
+      )}
+
+      {/* 編輯現有交易紀錄彈窗 */}
+      {editingTx && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-base font-bold text-white">編輯交易紀錄</h3>
+              </div>
+              <button
+                onClick={() => setEditingTx(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-1 bg-slate-950 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setEditType('expense')}
+                className={`py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                  editType === 'expense'
+                    ? 'bg-slate-800 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                支出
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditType('income')}
+                className={`py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                  editType === 'income'
+                    ? 'bg-emerald-500/20 text-emerald-400'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                收入
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateTransaction} className="space-y-3.5">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">幣種與金額</label>
+                <div className="flex gap-2">
+                  <select
+                    value={editCurrency}
+                    onChange={(e) => setEditCurrency(e.target.value)}
+                    className="px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    {SUPPORTED_CURRENCIES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.code}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    value={editAmount}
+                    onChange={(e) => setEditAmount(e.target.value)}
+                    className="flex-1 px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                {editHkdPreview !== null && (
+                  <p className="text-[11px] text-emerald-400 mt-1 tabular-nums">
+                    實時匯率換算：≈ HK${editHkdPreview.toFixed(2)}（1 {editCurrency} ={' '}
+                    {getRateToHkd(editCurrency, rates).toFixed(4)} HKD）
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">帳戶</label>
+                  <select
+                    value={editAccountId}
+                    onChange={(e) => handleSelectEditAccount(e.target.value)}
+                    className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="">不指定帳戶</option>
+                    {accounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.currency})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">日期</label>
+                  <input
+                    type="date"
+                    required
+                    value={editDate}
+                    onChange={(e) => setEditDate(e.target.value)}
+                    className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">商戶 / 項目名稱</label>
+                <input
+                  type="text"
+                  required
+                  value={editMerchant}
+                  onChange={(e) => setEditMerchant(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              {editType === 'expense' && (
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1.5">分類</label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {CATEGORIES.filter((c) => c.name !== '收入').map((c) => (
+                      <button
+                        key={c.name}
+                        type="button"
+                        onClick={() => setEditCategory(c.name)}
+                        className={`py-2 px-2 rounded-xl text-xs font-medium border transition cursor-pointer ${
+                          editCategory === c.name
+                            ? 'bg-emerald-500/15 border-emerald-500 text-emerald-300'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {c.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">備註（選填）</label>
+                <input
+                  type="text"
+                  value={editNote}
+                  onChange={(e) => setEditNote(e.target.value)}
+                  placeholder="補充說明..."
+                  className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-sm text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={updatingTx}
+                className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-sm rounded-xl transition cursor-pointer"
+              >
+                {updatingTx ? '儲存修改中...' : '儲存修改'}
+              </button>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* PDF 月結單匯入與預覽彈窗 */}
@@ -1779,7 +2285,6 @@ export default function Dashboard({ session }) {
               </button>
             </div>
 
-            {/* 帳戶與幣種設定列 */}
             <div className="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs shrink-0">
               <div>
                 <span className="text-[10px] text-slate-500 block mb-1">對應帳戶</span>
