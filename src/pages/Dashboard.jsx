@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   AlertCircle,
   FileText,
+  FileSpreadsheet,
   Upload,
   Lock,
   CheckSquare,
@@ -26,6 +27,7 @@ import {
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { extractTextFromPdf } from '../lib/pdfParser'
+import { parseBillCsv } from '../lib/csvBillParser'
 import CalendarView from '../components/CalendarView'
 import AnalyticsView from '../components/AnalyticsView'
 import AccountsModal from '../components/AccountsModal'
@@ -96,6 +98,18 @@ export default function Dashboard({ session }) {
   const [pdfPreviewList, setPdfPreviewList] = useState([])
   const [pdfImporting, setPdfImporting] = useState(false)
   const fileInputRef = useRef(null)
+
+  // Alipay / WeChat Pay CSV 帳單匯入狀態
+  const [showCsvModal, setShowCsvModal] = useState(false)
+  const [csvAccountId, setCsvAccountId] = useState('')
+  const [csvCurrency, setCsvCurrency] = useState('CNY')
+  const [csvPlatform, setCsvPlatform] = useState('')
+  const [csvFileName, setCsvFileName] = useState('')
+  const [csvParsing, setCsvParsing] = useState(false)
+  const [csvError, setCsvError] = useState('')
+  const [csvPreviewList, setCsvPreviewList] = useState([])
+  const [csvImporting, setCsvImporting] = useState(false)
+  const csvFileInputRef = useRef(null)
 
   // 手動新增記帳表單欄位
   const [txType, setTxType] = useState('expense')
@@ -379,7 +393,7 @@ export default function Dashboard({ session }) {
     }
   }
 
-  // 開啟與重置 PDF 匯入彈窗
+  // ==================== PDF 月結單匯入邏輯 ====================
   const openPdfModal = () => {
     setPdfFile(null)
     setPdfPassword('')
@@ -556,6 +570,116 @@ export default function Dashboard({ session }) {
     }
   }
 
+  // ==================== Alipay / WeChat Pay CSV 匯入邏輯 ====================
+  const openCsvModal = () => {
+    setCsvFileName('')
+    setCsvPlatform('')
+    setCsvError('')
+    setCsvPreviewList([])
+    setCsvCurrency(csvAccountId && accountsMap[csvAccountId] ? accountsMap[csvAccountId].currency : 'CNY')
+    setShowCsvModal(true)
+  }
+
+  const handleSelectCsvAccount = (accId) => {
+    setCsvAccountId(accId)
+    if (accId && accountsMap[accId]) {
+      setCsvCurrency(accountsMap[accId].currency || 'CNY')
+    }
+  }
+
+  const handleCsvFileChange = async (e) => {
+    const selected = e.target.files?.[0]
+    if (!selected) return
+
+    setCsvFileName(selected.name)
+    setCsvError('')
+    setCsvPreviewList([])
+    setCsvParsing(true)
+
+    try {
+      const { platform, transactions: parsedList } = await parseBillCsv(selected)
+      if (parsedList.length === 0) {
+        setCsvError('檔案中找不到有效的收支金額紀錄。')
+      } else {
+        setCsvPlatform(platform)
+        setCsvPreviewList(parsedList)
+      }
+    } catch (err) {
+      setCsvError(err.message || '解析 CSV 帳單時發生錯誤')
+    } finally {
+      setCsvParsing(false)
+      e.target.value = ''
+    }
+  }
+
+  const toggleCsvPreviewItem = (tempId) => {
+    setCsvPreviewList((prev) =>
+      prev.map((item) => (item.tempId === tempId ? { ...item, checked: !item.checked } : item))
+    )
+  }
+
+  const updateCsvPreviewCategory = (tempId, newCategory) => {
+    setCsvPreviewList((prev) =>
+      prev.map((item) => (item.tempId === tempId ? { ...item, category: newCategory } : item))
+    )
+  }
+
+  const toggleAllCsvValidItems = (selectAll) => {
+    setCsvPreviewList((prev) =>
+      prev.map((item) => ({
+        ...item,
+        checked: selectAll ? !item.skipTag : false
+      }))
+    )
+  }
+
+  const handleConfirmCsvImport = async () => {
+    const selectedItems = csvPreviewList.filter((item) => item.checked && item.amount > 0)
+    if (selectedItems.length === 0) return
+
+    setCsvImporting(true)
+    setCsvError('')
+
+    const rateToHkd = getRateToHkd(csvCurrency, rates)
+    const platformLabel =
+      csvPlatform === 'wechat' ? '微信支付' : csvPlatform === 'alipay' ? '支付寶' : 'CSV帳單'
+
+    const rowsToInsert = selectedItems.map((item) => ({
+      transaction_date: item.transaction_date,
+      merchant: item.merchant,
+      amount: item.amount,
+      currency: csvCurrency,
+      exchange_rate: rateToHkd,
+      account_id: csvAccountId || null,
+      type: item.type,
+      category: item.type === 'income' ? '收入' : item.category,
+      note: item.note || null,
+      source: 'csv_import'
+    }))
+
+    const { error } = await supabase.from('transactions').insert(rowsToInsert)
+    setCsvImporting(false)
+
+    if (error) {
+      setCsvError('批次寫入資料庫失敗：' + error.message)
+      return
+    }
+
+    setShowCsvModal(false)
+    setAiFeedback({
+      type: 'success',
+      text: `成功從 ${platformLabel} CSV 匯入 ${rowsToInsert.length} 筆交易紀錄（${csvCurrency}）！`
+    })
+
+    fetchAccountsAndGoals()
+    const targetMonth = rowsToInsert[0].transaction_date.slice(0, 7)
+    if (targetMonth && targetMonth !== currentMonth) {
+      setCurrentMonth(targetMonth)
+    } else {
+      fetchMonthData()
+    }
+  }
+
   // 手動儲存新增的交易紀錄
   const handleAddTransaction = async (e) => {
     e.preventDefault()
@@ -602,6 +726,7 @@ export default function Dashboard({ session }) {
   }
 
   const selectedPdfCount = pdfPreviewList.filter((i) => i.checked).length
+  const selectedCsvCount = csvPreviewList.filter((i) => i.checked).length
   const manualHkdPreview =
     txCurrency !== 'HKD' && Number(amount) > 0
       ? Number(amount) * getRateToHkd(txCurrency, rates)
@@ -613,8 +738,8 @@ export default function Dashboard({ session }) {
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-28">
       <div className="max-w-md mx-auto px-4 pt-5 space-y-4">
         {/* 頂部導覽與月份切換 */}
-        <header className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-xl p-1">
+        <header className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-xl p-1">
             <button
               onClick={() => shiftMonth(-1)}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
@@ -622,7 +747,7 @@ export default function Dashboard({ session }) {
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <span className="text-sm font-semibold px-1.5 tracking-wide tabular-nums">
+            <span className="text-xs sm:text-sm font-semibold px-1 tracking-wide tabular-nums">
               {currentMonth}
             </span>
             <button
@@ -637,18 +762,27 @@ export default function Dashboard({ session }) {
           <div className="flex items-center gap-1.5">
             <button
               onClick={openPdfModal}
-              className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white transition cursor-pointer"
+              className="flex items-center gap-1 px-2 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white transition cursor-pointer"
               title="匯入銀行/信用卡 PDF 月結單"
             >
               <FileText className="w-3.5 h-3.5 text-sky-400" />
-              月結單
+              <span>PDF</span>
+            </button>
+            <button
+              onClick={openCsvModal}
+              className="flex items-center gap-1 px-2 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white transition cursor-pointer"
+              title="匯入支付寶 / 微信支付 CSV 帳單"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-amber-400" />
+              <span>CSV</span>
             </button>
             <button
               onClick={() => openBudgetGoalsModal('budgets')}
-              className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white transition cursor-pointer"
+              className="flex items-center gap-1 px-2 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white transition cursor-pointer"
+              title="預算與存錢目標"
             >
               <Target className="w-3.5 h-3.5 text-emerald-400" />
-              預算/目標
+              <span>預算</span>
             </button>
             <button
               onClick={handleLogout}
@@ -1024,7 +1158,9 @@ export default function Dashboard({ session }) {
               ) : transactions.length === 0 ? (
                 <div className="py-12 text-center rounded-2xl bg-slate-900/40 border border-slate-800/60">
                   <p className="text-sm text-slate-400">這個月還沒有任何記帳紀錄</p>
-                  <p className="text-xs text-slate-500 mt-1">試試上方 AI 輸入框或點擊右上角匯入 PDF 月結單</p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    試試上方 AI 輸入框，或點擊右上角匯入 PDF / CSV 帳單
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -1058,6 +1194,11 @@ export default function Dashboard({ session }) {
                               {tx.source === 'pdf_import' && (
                                 <span className="px-1.5 py-0.5 text-[10px] rounded bg-sky-500/10 text-sky-400 shrink-0">
                                   PDF
+                                </span>
+                              )}
+                              {tx.source === 'csv_import' && (
+                                <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-500/10 text-amber-400 shrink-0">
+                                  CSV
                                 </span>
                               )}
                             </div>
@@ -1385,6 +1526,219 @@ export default function Dashboard({ session }) {
                   {pdfImporting
                     ? '正在寫入資料庫...'
                     : `一鍵匯入所選紀錄 (${selectedPdfCount} 筆)`}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Alipay / WeChat Pay CSV 帳單匯入與預覽彈窗 */}
+      {showCsvModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-4">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4 max-h-[88vh] flex flex-col">
+            <div className="flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <FileSpreadsheet className="w-5 h-5 text-amber-400" />
+                <div>
+                  <h3 className="text-base font-bold text-white">匯入支付寶 / 微信 CSV 帳單</h3>
+                  {csvPlatform && (
+                    <span className="text-[11px] text-amber-400">
+                      已自動識別：{csvPlatform === 'wechat' ? '微信支付帳單' : '支付寶交易明細'}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <button
+                onClick={() => setShowCsvModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* 帳戶與幣種設定列 */}
+            <div className="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs shrink-0">
+              <div>
+                <span className="text-[10px] text-slate-500 block mb-1">對應帳戶</span>
+                <select
+                  value={csvAccountId}
+                  onChange={(e) => handleSelectCsvAccount(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white focus:outline-none"
+                >
+                  <option value="">不指定帳戶</option>
+                  {accounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.name} ({acc.currency})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 block mb-1">帳單幣種</span>
+                <select
+                  value={csvCurrency}
+                  onChange={(e) => setCsvCurrency(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white focus:outline-none"
+                >
+                  {SUPPORTED_CURRENCIES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.code} ({c.name})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {csvPreviewList.length === 0 && (
+              <div className="space-y-4">
+                <input
+                  ref={csvFileInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={handleCsvFileChange}
+                  className="hidden"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => csvFileInputRef.current?.click()}
+                  disabled={csvParsing}
+                  className="w-full py-8 px-4 rounded-2xl border-2 border-dashed border-slate-700 hover:border-amber-400/60 bg-slate-950/60 flex flex-col items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-7 h-7 text-amber-400" />
+                  <span className="text-sm font-medium text-slate-200">
+                    {csvFileName || '點擊選擇支付寶或微信支付匯出的 .csv 檔案'}
+                  </span>
+                  <span className="text-xs text-slate-500 text-center leading-relaxed">
+                    自動相容 GBK 與 UTF-8 編碼 · 100% 本機解析不上傳原始帳單
+                  </span>
+                </button>
+
+                {csvParsing && (
+                  <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center gap-2.5 text-xs text-amber-300">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span>正在解析 CSV 帳單與自動分類...</span>
+                  </div>
+                )}
+
+                {csvError && (
+                  <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-300 leading-relaxed">
+                    {csvError}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {csvPreviewList.length > 0 && (
+              <>
+                <div className="flex items-center justify-between text-xs text-slate-400 shrink-0">
+                  <span>
+                    解析出 {csvPreviewList.length} 筆（已選 {selectedCsvCount} 筆）
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleAllCsvValidItems(selectedCsvCount === 0)}
+                      className="text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      {selectedCsvCount === 0 ? '全選有效項' : '取消全選'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCsvPreviewList([])
+                        setCsvFileName('')
+                        setCsvPlatform('')
+                      }}
+                      className="text-amber-400 hover:underline cursor-pointer"
+                    >
+                      重選檔案
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-y-auto space-y-2 pr-1 flex-1 min-h-0">
+                  {csvPreviewList.map((item) => (
+                    <div
+                      key={item.tempId}
+                      className={`p-3 rounded-xl border transition flex items-center justify-between gap-2.5 ${
+                        item.checked
+                          ? 'bg-slate-950 border-slate-800'
+                          : 'bg-slate-950/40 border-slate-900 opacity-55'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleCsvPreviewItem(item.tempId)}
+                        className="text-slate-300 hover:text-emerald-400 shrink-0 cursor-pointer"
+                      >
+                        {item.checked ? (
+                          <CheckSquare className="w-4 h-4 text-emerald-400" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-600" />
+                        )}
+                      </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-xs font-medium text-white truncate">{item.merchant}</p>
+                          {item.skipTag && (
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-slate-800 text-slate-400 shrink-0">
+                              {item.skipTag}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 mt-1">
+                          <span className="text-[11px] text-slate-400">{item.transaction_date}</span>
+                          {item.type === 'expense' && (
+                            <select
+                              value={item.category}
+                              onChange={(e) => updateCsvPreviewCategory(item.tempId, e.target.value)}
+                              className="bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 text-[11px] text-slate-300 focus:outline-none"
+                            >
+                              {CATEGORIES.filter((c) => c.name !== '收入').map((c) => (
+                                <option key={c.name} value={c.name}>
+                                  {c.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          {item.note && (
+                            <span className="text-[10px] text-slate-500 truncate max-w-[90px]">
+                              {item.note}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <span
+                        className={`text-xs font-semibold tabular-nums shrink-0 ${
+                          item.type === 'income' ? 'text-emerald-400' : 'text-white'
+                        }`}
+                      >
+                        {item.type === 'income' ? '+' : '-'}
+                        {formatMoney(item.amount, csvCurrency)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {csvError && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-300 shrink-0">
+                    {csvError}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleConfirmCsvImport}
+                  disabled={selectedCsvCount === 0 || csvImporting}
+                  className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-sm rounded-xl transition shrink-0 cursor-pointer"
+                >
+                  {csvImporting
+                    ? '正在寫入資料庫...'
+                    : `一鍵匯入所選紀錄 (${selectedCsvCount} 筆)`}
                 </button>
               </>
             )}
