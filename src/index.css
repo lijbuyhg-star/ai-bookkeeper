@@ -1,0 +1,11 @@
+/* 檔案路徑：ai-bookkeeper/src/index.css */
+@import "tailwindcss";
+
+/* 預留 iPhone 頂部狀態列與底部橫條的安全邊距 */
+@layer base {
+  body {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    overscroll-behavior-y: none;
+  }
+}
