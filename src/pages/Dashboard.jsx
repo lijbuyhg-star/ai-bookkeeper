@@ -17,10 +17,15 @@ import {
   Upload,
   Lock,
   CheckSquare,
-  Square
+  Square,
+  List,
+  CalendarDays,
+  PieChart as PieChartIcon
 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { extractTextFromPdf } from '../lib/pdfParser'
+import CalendarView from '../components/CalendarView'
+import AnalyticsView from '../components/AnalyticsView'
 import {
   CATEGORIES,
   getCategoryMeta,
@@ -29,8 +34,9 @@ import {
 } from '../constants/categories'
 
 export default function Dashboard({ session }) {
-  // 當前檢視的月份 (YYYY-MM)
+  // 當前檢視的月份 (YYYY-MM) 與分頁模式 ('list' | 'calendar' | 'charts')
   const [currentMonth, setCurrentMonth] = useState(getCurrentMonthLocal())
+  const [activeTab, setActiveTab] = useState('list')
   const [transactions, setTransactions] = useState([])
   const [monthlyBudget, setMonthlyBudget] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -234,11 +240,9 @@ export default function Dashboard({ session }) {
     setPdfStatusText('正在本機解密與萃取月結單文字...')
 
     try {
-      // 1. 本機萃取每一頁文字（原始檔案不離開裝置）
       const { pages, numPages } = await extractTextFromPdf(fileToProcess, passwordInput)
       setPdfNeedsPassword(false)
 
-      // 將多頁文字合併並按約 11,000 字元分段，確保多頁月結單不會超過模型單次上限
       const chunks = []
       let currentChunk = ''
       for (const pageText of pages) {
@@ -253,7 +257,6 @@ export default function Dashboard({ session }) {
 
       let allExtracted = []
 
-      // 2. 逐段呼叫雲端 Edge Function 解析交易明細
       for (let i = 0; i < chunks.length; i++) {
         setPdfStatusText(
           `AI 正在解析交易明細（共 ${numPages} 頁，進度 ${i + 1}/${chunks.length}）...`
@@ -294,7 +297,6 @@ export default function Dashboard({ session }) {
         return
       }
 
-      // 3. 整理為預覽勾選清單（信用卡還款項目預設不勾選，避免重複計算）
       const formattedList = allExtracted.map((item, idx) => ({
         tempId: `${Date.now()}-${idx}`,
         checked: !item.is_repayment,
@@ -339,21 +341,18 @@ export default function Dashboard({ session }) {
     processPdfStatement(pdfFile, pdfPassword.trim())
   }
 
-  // 切換單筆預覽項目的勾選狀態
   const togglePreviewItem = (tempId) => {
     setPdfPreviewList((prev) =>
       prev.map((item) => (item.tempId === tempId ? { ...item, checked: !item.checked } : item))
     )
   }
 
-  // 修改單筆預覽項目的分類
   const updatePreviewCategory = (tempId, newCategory) => {
     setPdfPreviewList((prev) =>
       prev.map((item) => (item.tempId === tempId ? { ...item, category: newCategory } : item))
     )
   }
 
-  // 一鍵匯入所有勾選的月結單交易
   const handleConfirmPdfImport = async () => {
     const selectedItems = pdfPreviewList.filter((item) => item.checked && item.amount > 0)
     if (selectedItems.length === 0) return
@@ -385,7 +384,6 @@ export default function Dashboard({ session }) {
       text: `成功從月結單匯入 ${rowsToInsert.length} 筆交易紀錄！`
     })
 
-    // 自動切換至匯入交易的主要月份，方便立即檢視
     const targetMonth = rowsToInsert[0].transaction_date.slice(0, 7)
     if (targetMonth && targetMonth !== currentMonth) {
       setCurrentMonth(targetMonth)
@@ -461,7 +459,7 @@ export default function Dashboard({ session }) {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-28">
-      <div className="max-w-md mx-auto px-4 pt-5 space-y-5">
+      <div className="max-w-md mx-auto px-4 pt-5 space-y-4">
         {/* 頂部導覽與月份切換 */}
         <header className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded-xl p-1">
@@ -527,7 +525,6 @@ export default function Dashboard({ session }) {
             </div>
           </div>
 
-          {/* 預算進度條 */}
           <div className="pt-2 border-t border-slate-800/80 space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">
@@ -559,164 +556,222 @@ export default function Dashboard({ session }) {
           </div>
         </section>
 
-        {/* AI 一句話自然語言快速記帳區 */}
-        <section className="space-y-2">
-          <form
-            onSubmit={handleAiQuickAdd}
-            className="p-2 rounded-2xl bg-slate-900 border border-emerald-500/30 focus-within:border-emerald-400 transition flex items-center gap-2 shadow-sm"
+        {/* 三大功能分頁切換列：明細 / 日曆 / 圖表分析 */}
+        <nav className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-900 border border-slate-800/80">
+          <button
+            type="button"
+            onClick={() => setActiveTab('list')}
+            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+              activeTab === 'list'
+                ? 'bg-slate-800 text-white shadow-xs'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
           >
-            <div className="pl-2 text-emerald-400 shrink-0">
-              <Sparkles className="w-4 h-4" />
-            </div>
-            <input
-              type="text"
-              value={aiInput}
-              onChange={(e) => setAiInput(e.target.value)}
-              disabled={aiParsing}
-              placeholder="AI 一句話記帳：例如「午餐譚仔 58，地鐵 12」"
-              className="w-full bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none py-1.5"
-            />
-            <button
-              type="submit"
-              disabled={!aiInput.trim() || aiParsing}
-              className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shrink-0 transition cursor-pointer"
-            >
-              {aiParsing ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  解析中
-                </>
-              ) : (
-                <>
-                  <Send className="w-3.5 h-3.5" />
-                  記帳
-                </>
-              )}
-            </button>
-          </form>
+            <List className="w-3.5 h-3.5 text-emerald-400" />
+            明細
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('calendar')}
+            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+              activeTab === 'calendar'
+                ? 'bg-slate-800 text-white shadow-xs'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <CalendarDays className="w-3.5 h-3.5 text-sky-400" />
+            日曆
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('charts')}
+            className={`py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+              activeTab === 'charts'
+                ? 'bg-slate-800 text-white shadow-xs'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <PieChartIcon className="w-3.5 h-3.5 text-amber-400" />
+            圖表分析
+          </button>
+        </nav>
 
-          {/* AI 解析結果回饋提示 */}
-          {aiFeedback && (
-            <div
-              className={`p-3 rounded-xl border text-xs flex items-start justify-between gap-2 ${
-                aiFeedback.type === 'success'
-                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
-                  : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
-              }`}
-            >
-              <div className="flex items-start gap-2">
-                {aiFeedback.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                )}
-                <span className="leading-relaxed">{aiFeedback.text}</span>
-              </div>
-              <button
-                onClick={() => setAiFeedback(null)}
-                className="text-slate-400 hover:text-white shrink-0 cursor-pointer"
+        {/* 分頁一：AI 一句話記帳 + 交易明細列表 */}
+        {activeTab === 'list' && (
+          <>
+            <section className="space-y-2">
+              <form
+                onSubmit={handleAiQuickAdd}
+                className="p-2 rounded-2xl bg-slate-900 border border-emerald-500/30 focus-within:border-emerald-400 transition flex items-center gap-2 shadow-sm"
               >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-        </section>
+                <div className="pl-2 text-emerald-400 shrink-0">
+                  <Sparkles className="w-4 h-4" />
+                </div>
+                <input
+                  type="text"
+                  value={aiInput}
+                  onChange={(e) => setAiInput(e.target.value)}
+                  disabled={aiParsing}
+                  placeholder="AI 一句話記帳：例如「午餐譚仔 58，地鐵 12」"
+                  className="w-full bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none py-1.5"
+                />
+                <button
+                  type="submit"
+                  disabled={!aiInput.trim() || aiParsing}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shrink-0 transition cursor-pointer"
+                >
+                  {aiParsing ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      解析中
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-3.5 h-3.5" />
+                      記帳
+                    </>
+                  )}
+                </button>
+              </form>
 
-        {/* 交易明細列表 */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              交易明細 ({transactions.length})
-            </h2>
-          </div>
-
-          {loading ? (
-            <div className="py-12 flex justify-center">
-              <Loader2 className="w-6 h-6 text-emerald-400 animate-spin" />
-            </div>
-          ) : transactions.length === 0 ? (
-            <div className="py-12 text-center rounded-2xl bg-slate-900/40 border border-slate-800/60">
-              <p className="text-sm text-slate-400">這個月還沒有任何記帳紀錄</p>
-              <p className="text-xs text-slate-500 mt-1">試試上方 AI 輸入框或點擊右上角匯入 PDF 月結單</p>
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {transactions.map((tx) => {
-                const meta = getCategoryMeta(tx.category)
-                const IconComponent = meta.icon
-                const isIncome = tx.type === 'income'
-
-                return (
-                  <div
-                    key={tx.id}
-                    className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800/80 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div
-                        className={`w-10 h-10 rounded-xl ${meta.bg} flex items-center justify-center shrink-0`}
-                      >
-                        <IconComponent className={`w-5 h-5 ${meta.color}`} />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <p className="text-sm font-medium text-white truncate">{tx.merchant}</p>
-                          {tx.source === 'ai_text' && (
-                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/10 text-emerald-400 shrink-0">
-                              AI
-                            </span>
-                          )}
-                          {tx.source === 'pdf_import' && (
-                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-sky-500/10 text-sky-400 shrink-0">
-                              PDF
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5">
-                          <span>{tx.transaction_date}</span>
-                          <span>·</span>
-                          <span>{tx.category}</span>
-                          {tx.note && (
-                            <>
-                              <span>·</span>
-                              <span className="truncate max-w-[110px]">{tx.note}</span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2.5 shrink-0">
-                      <span
-                        className={`text-sm font-semibold tabular-nums ${
-                          isIncome ? 'text-emerald-400' : 'text-white'
-                        }`}
-                      >
-                        {isIncome ? '+' : '-'}${Number(tx.amount).toLocaleString()}
-                      </span>
-
-                      {confirmDeleteId === tx.id ? (
-                        <button
-                          onClick={() => handleDeleteTransaction(tx.id)}
-                          className="px-2 py-1 rounded-lg bg-rose-500 text-white text-xs font-medium cursor-pointer"
-                        >
-                          確認
-                        </button>
-                      ) : (
-                        <button
-                          onClick={() => setConfirmDeleteId(tx.id)}
-                          className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 transition cursor-pointer"
-                          title="刪除"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
+              {aiFeedback && (
+                <div
+                  className={`p-3 rounded-xl border text-xs flex items-start justify-between gap-2 ${
+                    aiFeedback.type === 'success'
+                      ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    {aiFeedback.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                    )}
+                    <span className="leading-relaxed">{aiFeedback.text}</span>
                   </div>
-                )
-              })}
-            </div>
-          )}
-        </section>
+                  <button
+                    onClick={() => setAiFeedback(null)}
+                    className="text-slate-400 hover:text-white shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-3">
+              <div className="flex items-center justify-between px-1">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  交易明細 ({transactions.length})
+                </h2>
+              </div>
+
+              {loading ? (
+                <div className="py-12 flex justify-center">
+                  <Loader2 className="w-6 h-6 text-emerald-400 animate-spin" />
+                </div>
+              ) : transactions.length === 0 ? (
+                <div className="py-12 text-center rounded-2xl bg-slate-900/40 border border-slate-800/60">
+                  <p className="text-sm text-slate-400">這個月還沒有任何記帳紀錄</p>
+                  <p className="text-xs text-slate-500 mt-1">試試上方 AI 輸入框或點擊右上角匯入 PDF 月結單</p>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {transactions.map((tx) => {
+                    const meta = getCategoryMeta(tx.category)
+                    const IconComponent = meta.icon
+                    const isIncome = tx.type === 'income'
+
+                    return (
+                      <div
+                        key={tx.id}
+                        className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800/80 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`w-10 h-10 rounded-xl ${meta.bg} flex items-center justify-center shrink-0`}
+                          >
+                            <IconComponent className={`w-5 h-5 ${meta.color}`} />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <p className="text-sm font-medium text-white truncate">{tx.merchant}</p>
+                              {tx.source === 'ai_text' && (
+                                <span className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-500/10 text-emerald-400 shrink-0">
+                                  AI
+                                </span>
+                              )}
+                              {tx.source === 'pdf_import' && (
+                                <span className="px-1.5 py-0.5 text-[10px] rounded bg-sky-500/10 text-sky-400 shrink-0">
+                                  PDF
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5">
+                              <span>{tx.transaction_date}</span>
+                              <span>·</span>
+                              <span>{tx.category}</span>
+                              {tx.note && (
+                                <>
+                                  <span>·</span>
+                                  <span className="truncate max-w-[110px]">{tx.note}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <span
+                            className={`text-sm font-semibold tabular-nums ${
+                              isIncome ? 'text-emerald-400' : 'text-white'
+                            }`}
+                          >
+                            {isIncome ? '+' : '-'}${Number(tx.amount).toLocaleString()}
+                          </span>
+
+                          {confirmDeleteId === tx.id ? (
+                            <button
+                              onClick={() => handleDeleteTransaction(tx.id)}
+                              className="px-2 py-1 rounded-lg bg-rose-500 text-white text-xs font-medium cursor-pointer"
+                            >
+                              確認
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => setConfirmDeleteId(tx.id)}
+                              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-400 transition cursor-pointer"
+                              title="刪除"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* 分頁二：日曆視圖 */}
+        {activeTab === 'calendar' && (
+          <CalendarView currentMonth={currentMonth} transactions={transactions} />
+        )}
+
+        {/* 分頁三：圓形圖、棒形圖與 AI 分析 */}
+        {activeTab === 'charts' && (
+          <AnalyticsView
+            currentMonth={currentMonth}
+            transactions={transactions}
+            totalExpense={totalExpense}
+            totalIncome={totalIncome}
+            monthlyBudget={monthlyBudget}
+          />
+        )}
       </div>
 
       {/* 右下角懸浮手動新增按鈕 */}
@@ -745,7 +800,6 @@ export default function Dashboard({ session }) {
               </button>
             </div>
 
-            {/* 選擇檔案區 */}
             {pdfPreviewList.length === 0 && (
               <div className="space-y-4">
                 <input
@@ -771,7 +825,6 @@ export default function Dashboard({ session }) {
                   </span>
                 </button>
 
-                {/* 加密 PDF 密碼輸入框 */}
                 {pdfNeedsPassword && (
                   <form onSubmit={handleUnlockPdfSubmit} className="space-y-2.5">
                     <label className="block text-xs text-slate-300">請輸入 PDF 開啟密碼</label>
@@ -813,7 +866,6 @@ export default function Dashboard({ session }) {
               </div>
             )}
 
-            {/* 解析結果預覽與勾選列表 */}
             {pdfPreviewList.length > 0 && (
               <>
                 <div className="flex items-center justify-between text-xs text-slate-400 shrink-0">
